@@ -1,0 +1,3 @@
+[submodule "sources/slouniki"]
+	path = sources/slouniki
+	url = https://github.com/verbumby/slouniki.git

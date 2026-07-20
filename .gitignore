@@ -1,0 +1,19 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.Python
+
+# Generated intermediate artifacts (regenerable via the pipelines)
+output/
+
+# SQLite databases (regenerable via vocabulary/scripts/convert_*.py)
+*.sqlite3*
+
+# External GrammarDB release download (see README.md)
+sources/grammardb
+
+# Misc
+.DS_Store
+cc.be.300.vec
