@@ -1,96 +1,106 @@
-# slovy.data
+# 🧮 slovy.data
 
-Data pipelines powering [slovy.games](https://slovy.games) — daily Belarusian word games.
+**Data pipelines powering [slovy.games](https://slovy.games)** — daily Belarusian word games.
 
-This repo generates all game data:
+![Python](https://img.shields.io/badge/python-3.13-blue?logo=python&logoColor=white)
+![Games](https://img.shields.io/badge/games-Побач_·_Валошка-green)
+![Data](https://img.shields.io/badge/words-86%2C770_×_384d-orange)
 
-| Game | Published data (versioned in git) | Pipeline |
+Every word list, embedding, target pool and puzzle the games serve is born here.
+
+| 🎮 Game | 📦 Versioned data | ⚙️ Pipeline |
 | --- | --- | --- |
-| **Побач** (semantic word guessing) | `pobach/data/{vectors.bin, words.json, targets.json}` | BE→EN translation (Gemini Flash) + English embeddings (`gemini-embedding-001`), PCA + Int8 quantization, LLM-curated target pool |
-| **Валошка** (spelling bee) | `valoshka/data/puzzles.json` | Puzzle generation from Klyshka headwords + GrammarDB inflections, curated forbidden-word list |
+| **Побач** — guess a word by semantic closeness | `pobach/data/` — `vectors.bin` · `words.json` · `targets.json` | BE→EN translation (Gemini Flash) + English embeddings (`gemini-embedding-001`) → PCA → Int8; LLM-curated target pool |
+| **Валошка** — spelling bee | `valoshka/data/` — `puzzles.json` (365 daily puzzles) | Klyshka headwords + GrammarDB inflections → vectorized puzzle search; curated forbidden-word list |
 
-## Layout
-
-```
-pobach/
-  scripts/        # embeddings, compression, target selection, analysis
-  data/           # VERSIONED final artifacts → copied to slovy.games/src/data/
-valoshka/
-  scripts/        # puzzle generation + forbidden-word discovery
-  data/           # VERSIONED puzzles.json → copied to slovy.games/src/games/valoshka/data/
-vocabulary/
-  scripts/        # shared source processing (dictionaries, GrammarDB → SQLite)
-  data/           # tracked word lists (wiki_10k.*, forbidden_words.txt, …); SQLite DBs are gitignored
-sources/
-  slouniki/       # git submodule → github.com/verbumby/slouniki (Belarusian dictionaries)
-  grammardb/      # external GrammarDB release (gitignored, see below)
-cli/              # playground CLI game for testing embeddings
-output/           # gitignored intermediate artifacts (embedding caches, build dirs)
-```
-
-## Setup
+## 🚀 Quickstart
 
 ```bash
-git clone --recurse-submodules <this-repo>
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-export POBACH_GEMINI_API_KEY=your_key_here   # for translation / LLM steps
+git clone --recurse-submodules <this-repo> && cd slovy.data
+make setup          # venv + deps + slouniki submodule
+make validate       # sanity-check the versioned data
+make check WORD=клон  # see it work: semantic neighbors, no API key needed
 ```
 
-### GrammarDB (external download)
+The repo ships with current data and all caches — **it works offline out of the box**.
+An API key is only needed to *regenerate*: `export POBACH_GEMINI_API_KEY=…` (see `.env.example`).
 
-`convert_grammardb_to_sqlite.py` expects a GrammarDB XML release (files `A1.xml`, `N1.xml`, …) at `sources/grammardb/`. Download a release from [github.com/Belarus/GrammarDB](https://github.com/Belarus/GrammarDB) and place it there, e.g.:
+## 🗺️ Repo map
+
+```
+📁 pobach/
+  ├── scripts/     embeddings · compression · target selection · analysis
+  └── data/        ⭐ VERSIONED artifacts → copied to slovy.games/src/data/
+📁 valoshka/
+  ├── scripts/     puzzle generation · forbidden-word discovery
+  └── data/        ⭐ VERSIONED puzzles.json → copied to slovy.games/.../valoshka/data/
+📁 vocabulary/
+  ├── scripts/     dictionaries + GrammarDB → SQLite converters & parsers
+  └── data/        word lists (wiki_10k.*, forbidden_words.txt, …); SQLite gitignored
+📁 sources/
+  ├── slouniki/    git submodule → verbumby/slouniki (22 Belarusian dictionaries)
+  └── grammardb/   external GrammarDB release (gitignored — see below)
+📁 cli/            playground CLI game for poking the embeddings
+📁 tools/          validate_data.py (mirrors the game's build-time checks)
+📁 output/         gitignored intermediates — incl. the 💰 API-expensive embedding cache
+```
+
+## ⚙️ Pipelines
+
+Everything is a `make` target; the repo venv is used automatically — no activation needed.
+
+### Побач
+
+```bash
+make db         # one-time: build SQLite DBs from sources/ (needs sources/grammardb)
+make embed      # 1. BE→EN translate + embed new words (incremental; needs API key)
+make compress   # 2. PCA → L2 norm → float jitter → Int8 (DIMS=384, local, no cost)
+make publish    # 3. refresh pobach/data + valoshka/data and validate them
+```
+
+Adding one word: append it to `output/ultimate_build/words.json`, then `make embed compress publish`.
+
+### Валошка
+
+```bash
+make puzzles    # generate → output/spelling_bee/puzzles.json
+make publish    # refresh valoshka/data/puzzles.json and validate
+```
+
+### Deploying to the game
+
+Deliberately manual (data changes affect player epochs):
+
+```bash
+cp pobach/data/* ../slovy.games/src/data/
+cp valoshka/data/puzzles.json ../slovy.games/src/games/valoshka/data/
+```
+
+## 📄 Data formats
+
+| File | Format |
+| --- | --- |
+| `pobach/data/vectors.bin` | `Int8Array`, 384 dims/word, row order matches `words.json` |
+| `pobach/data/words.json` | `["word1", "word2", …]` |
+| `pobach/data/targets.json` | `{history: {day: word}, pool: […]}` |
+| `valoshka/data/puzzles.json` | `[{date, center, outer: [6], answers: […]}, …]` |
+
+## 🧰 GrammarDB (external download)
+
+`make db` expects a GrammarDB XML release (`A1.xml`, `N1.xml`, …) at `sources/grammardb/`.
+Grab one from [github.com/Belarus/GrammarDB](https://github.com/Belarus/GrammarDB), e.g.:
 
 ```bash
 ln -s ~/Downloads/RELEASE-202601 sources/grammardb
 ```
 
-The generated `vocabulary/data/grammardb.sqlite3` is gitignored but cached locally — you only need the XML release to rebuild it from scratch.
+The built `vocabulary/data/grammardb.sqlite3` is cached locally — the XML release is only needed for a from-scratch rebuild.
 
-## Pipelines
+## ⚠️ Known follow-ups
 
-### Pobach (run from repo root)
+> **Forbidden-word list needs a curation pass.** The 2026-06-24 expansion of
+> `vocabulary/data/forbidden_words.txt` (+2,504 words) banned common words by mistake —
+> `клон`, `палоннік`, `ікона`. Review before the next Valoshka rollout.
 
-```bash
-# 0. One-time: build SQLite DBs from sources
-python3 vocabulary/scripts/convert_grammardb_to_sqlite.py
-python3 vocabulary/scripts/convert_html_dictionary.py
-
-# 1. BE→EN translations + embeddings (768d) — incremental, only new words hit the API
-python3 pobach/scripts/generate_gemini_translated_embeddings.py
-
-# 2. PCA → L2 norm → float jitter → Int8 quantization (local, no API cost)
-python3 pobach/scripts/compress_gemini_embeddings.py 384
-
-# 3. Publish: copy current output into the versioned data dir
-cp output/gemini_translated_compressed/384d/vectors.bin output/gemini_translated_compressed/384d/words.json pobach/data/
-cp output/ultimate_build/targets.json pobach/data/
-
-# 4. Deploy to the game (manual)
-cp pobach/data/* ../slovy.games/src/data/
-```
-
-Verify quality: `python3 pobach/scripts/check_neighbors.py <word>`
-
-### Valoshka (run from repo root)
-
-```bash
-# 1. Generate puzzles → output/spelling_bee/puzzles.json
-python3 valoshka/scripts/generate_spelling_bee.py
-
-# 2. Publish + deploy (manual)
-cp output/spelling_bee/puzzles.json valoshka/data/
-cp valoshka/data/puzzles.json ../slovy.games/src/games/valoshka/data/
-```
-
-## Data formats
-
-- `vectors.bin`: Int8Array, 384 dims per word, row order matches `words.json`
-- `words.json`: `["word1", "word2", ...]`
-- `targets.json`: `{history: {day: word}, pool: [...]}`
-- `puzzles.json`: `[{date, center, outer: [...], answers: [...]}, ...]`
-
-## Known follow-ups
-
-- The 2026-06-24 expansion of `vocabulary/data/forbidden_words.txt` (+2,504 words) contains false positives — common words like `клон`, `палоннік`, `ікона` were banned and dropped from regenerated Valoshka puzzles. The list needs a curation pass before the next puzzle rollout.
-- The data currently deployed at slovy.games predates this repo's snapshot (older target pool of 1,394 words, older puzzles). Rolling out the versioned data here is a deliberate, separate step.
+> **Deployed game data is older than this snapshot** (target pool 1,394 vs 337 words,
+> older puzzles). Rolling this data out is a separate, deliberate deployment.

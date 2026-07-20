@@ -35,48 +35,52 @@ sources/
   slouniki/        # git submodule (verbumby/slouniki)
   grammardb/       # external release, gitignored (see README)
 cli/               # playground CLI game
+tools/             # validate_data.py — data integrity checks
 output/            # gitignored intermediates (embedding caches!)
 ```
 
 ## Setup
 
 ```bash
-python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
+make setup                                # venv + deps + slouniki submodule
 export POBACH_GEMINI_API_KEY=your_key_here
 ```
 
 GrammarDB release must be present at `sources/grammardb/` (see README.md).
+The `venv` already exists in this checkout — all `make` targets use it automatically.
 
 ## Pipeline
 
-**Step 1** — translate + embed:
+Prefer the Makefile (`make` lists all targets); it invokes the venv python directly.
+Raw equivalents shown for reference.
+
+**Step 1** — translate + embed (`make embed`):
 ```bash
-python3 pobach/scripts/generate_gemini_translated_embeddings.py
-# With manual translation overrides (skip API call):
-python3 pobach/scripts/generate_gemini_translated_embeddings.py --translations my_translations.json
+venv/bin/python pobach/scripts/generate_gemini_translated_embeddings.py
+# With manual translation overrides (skip API call): --translations my_translations.json
 ```
 Incremental: only processes new words. Cache in `output/gemini_translated/`.
 
-**Step 2** — compress to Int8:
-```bash
-python3 pobach/scripts/compress_gemini_embeddings.py 384
-```
+**Step 2** — compress to Int8 (`make compress DIMS=384`):
 PCA → L2 norm → float jitter (ε=0.008) → Int8 quantize → tie-break. Must reprocess all (PCA is global), but no API cost.
 
-**Step 3** — publish + sync manually:
+**Step 3** — publish + validate (`make publish`):
+copies `output/…/{vectors.bin,words.json,targets.json}` → `pobach/data/` and
+`output/spelling_bee/puzzles.json` → `valoshka/data/`, then runs `tools/validate_data.py`.
+
+**Step 4** — deploy manually:
 ```bash
-cp output/gemini_translated_compressed/384d/{vectors.bin,words.json} pobach/data/
-cp output/ultimate_build/targets.json pobach/data/
 cp pobach/data/* ../slovy.games/src/data/
+cp valoshka/data/puzzles.json ../slovy.games/src/games/valoshka/data/
 ```
 
 ## Adding a Word
 
 1. Add to `output/ultimate_build/words.json`
-2. Run Step 1 (incremental — only new words call API)
-3. Run Step 2 (local, no cost)
-4. Publish (Step 3) and copy to `../slovy.games/src/data/`
-5. Verify: `python3 pobach/scripts/check_neighbors.py <word>`
+2. `make embed` (incremental — only new words call API)
+3. `make compress` (local, no cost)
+4. `make publish` + manual copy to `../slovy.games` (Step 4)
+5. Verify: `make check WORD=<word>`
 
 ## Data Formats
 
@@ -87,7 +91,7 @@ cp pobach/data/* ../slovy.games/src/data/
 
 ## Critical Notes
 
-- Always use the Python virtual environment: `source venv/bin/activate` before running any pipeline commands
+- Use `make` targets (they run `venv/bin/python` directly) or activate the venv first
 - All words must use same pipeline (embedding model consistency)
 - Word normalization: lowercase + apostrophe normalization before embedding
 - Float jitter is seeded per word index (`JITTER_SEED + idx`) — deterministic
