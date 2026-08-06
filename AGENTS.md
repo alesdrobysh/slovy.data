@@ -13,26 +13,25 @@ pobach/
   scripts/
     generate_gemini_translated_embeddings.py  # Step 1: BE→EN→embeddings
     compress_gemini_embeddings.py             # Step 2: PCA + Int8 quantization
-    generate_targets.py / refine_targets.py / filter_targets_llm.py  # Target pool
-    clean_dictionary_llm.py / filter_proper_nouns.py                 # Vocabulary curation
+    generate_targets.py                       # Scored target candidates
     generate_umap_coords.py                   # 2D UMAP coords (coords.bin)
-    check_neighbors.py / get_top_100.py       # Semantic neighbor checking
+    check_neighbors.py                        # Semantic neighbor checking
   data/            # VERSIONED artifacts: vectors.bin, words.json, targets.json
 valoshka/
   scripts/
     generate_spelling_bee.py                  # Puzzle generation
-    find_spelling_bee_forbidden.py            # Dictionary-marker-based bans
     find_forbidden_candidates.py              # GrammarDB-pattern-based ban candidates
   data/            # VERSIONED artifacts: puzzles.json
 vocabulary/
   scripts/
     parse_slouniki.py                         # BRS + Beldeu → vocabulary + definitions
-    parse_xml_vocabulary.py                   # XML vocabulary parsing
     convert_grammardb_to_sqlite.py            # GrammarDB XML → SQLite
-    convert_html_dictionary.py                # Klyshka HTML → SQLite
-  data/            # tracked word lists; *.sqlite3 gitignored
+    convert_html_dictionary.py                # tsblm2022 HTML → SQLite
+  data/            # curated word lists; *.sqlite3 and generated reports gitignored
 sources/
-  slouniki/        # git submodule (verbumby/slouniki)
+  slouniki/        # git submodule (verbumby/slouniki), sparse-checked-out to
+                   # the 3 dictionaries actually used: brs, beldeu, tsblm2022
+                   # (widen with `git -C sources/slouniki sparse-checkout set <dirs...>`)
   grammardb/       # external release, gitignored (see README)
 cli/               # playground CLI game
 tools/             # validate_data.py — data integrity checks
@@ -64,15 +63,26 @@ Incremental: only processes new words. Cache in `output/gemini_translated/`.
 **Step 2** — compress to Int8 (`make compress DIMS=384`):
 PCA → L2 norm → float jitter (ε=0.008) → Int8 quantize → tie-break. Must reprocess all (PCA is global), but no API cost.
 
+**Target curation** (`make targets`) scores candidates under
+`output/target_generation/`. Updating `output/ultimate_build/targets.json`
+from those scores is intentionally manual: preserve `history`, and treat a pool
+change as an epoch-sensitive deploy.
+
 **Step 3** — publish + validate (`make publish`):
 copies `output/…/{vectors.bin,words.json,targets.json}` → `pobach/data/` and
 `output/spelling_bee/puzzles.json` → `valoshka/data/`, then runs `tools/validate_data.py`.
 
 **Step 4** — deploy manually:
 ```bash
-cp pobach/data/* ../slovy.games/src/data/
-cp valoshka/data/puzzles.json ../slovy.games/src/games/valoshka/data/
+make verify-game                    # compare with the current game checkout
+make deploy GAME_DIR=../slovy.games # copy after an intentional regeneration
 ```
+⚠️ Побач's daily word is chosen by an LCG keyed on **target pool size**
+(`game-service.ts`); both games number days from an epoch date (`GAME_EPOCHS`
+in `../slovy.games/src/shared/config.ts`). If this regen changed the pool
+size/composition or puzzle set enough to shift day-index → word/puzzle
+mapping, bump `POBACH_EPOCH_DATE`/`VALOSHKA_EPOCH_DATE` in the same deploy —
+otherwise already-played days can retroactively reshuffle for players.
 
 ## Adding a Word
 
@@ -98,4 +108,5 @@ cp valoshka/data/puzzles.json ../slovy.games/src/games/valoshka/data/
 - Pool size determines LCG modulus in the game (auto-optimized)
 - Run scripts from the repo root — several use CWD-relative paths
 - `output/gemini_translated/` is the API-expensive embedding cache — never delete it
-- ⚠️ `vocabulary/data/forbidden_words.txt` (2026-06-24 expansion) has known false positives (`клон`, `палоннік`, `ікона`) — needs a curation pass before regenerating Valoshka puzzles for deployment
+- Published artifacts must remain byte-identical to the consumer checkout until
+  an intentional deploy; run `make verify-game` before publishing the repository

@@ -7,15 +7,19 @@ import numpy as np
 # Paths
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-DATA_DIR = os.path.join(ROOT_DIR, "output", "gemini_translated_compressed", "384d")
+DATA_DIR = os.path.join(ROOT_DIR, "pobach", "data")
 WORDS_PATH = os.path.join(DATA_DIR, "words.json")
 VECTORS_PATH = os.path.join(DATA_DIR, "vectors.bin")
 
 
 def main():
+    if len(sys.argv) < 2:
+        print("Usage: check_neighbors.py <word>")
+        return 1
+
     print(f"Loading data from {DATA_DIR}...")
     try:
-        with open(WORDS_PATH, "r") as f:
+        with open(WORDS_PATH, "r", encoding="utf-8") as f:
             words = json.load(f)
 
         vectors_raw = np.fromfile(VECTORS_PATH, dtype=np.int8)
@@ -26,13 +30,20 @@ def main():
         vectors = vectors / norms
     except Exception as e:
         print(f"Error loading data: {e}")
-        return
+        return 1
 
-    target = sys.argv[1].strip().lower()
+    target = (
+        sys.argv[1]
+        .strip()
+        .lower()
+        .replace("’", "'")
+        .replace("ʼ", "'")
+        .replace("`", "'")
+    )
 
     if target not in words:
         print(f"❌ Word '{target}' not found in dictionary!")
-        return
+        return 1
 
     target_idx = words.index(target)
     target_vec = vectors[target_idx]
@@ -68,6 +79,8 @@ def main():
 
         print(f"{line1}        {line2}        {line3}")
 
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

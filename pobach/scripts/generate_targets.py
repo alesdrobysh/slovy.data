@@ -209,10 +209,29 @@ def phase2_compute_neighbors(candidates_data: dict, force: bool = False) -> str:
     existing_lines = 0
     if os.path.exists(output_path) and not force:
         with open(output_path, "r", encoding="utf-8") as f:
-            existing_lines = sum(1 for _ in f)
-        if existing_lines >= len(candidate_words):
+            for existing_lines, line in enumerate(f, start=1):
+                try:
+                    existing_word = json.loads(line)["word"]
+                except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                    raise RuntimeError(
+                        f"Invalid resume data at {output_path}:{existing_lines}; "
+                        "rerun with --force"
+                    ) from exc
+                expected_word = candidate_words[existing_lines - 1]
+                if existing_word != expected_word:
+                    raise RuntimeError(
+                        f"Resume mismatch at line {existing_lines}: "
+                        f"expected {expected_word!r}, got {existing_word!r}; "
+                        "rerun with --force"
+                    )
+        if existing_lines == len(candidate_words):
             print(f"Phase 2 complete: {existing_lines} lines in {output_path}")
             return output_path
+        if existing_lines > len(candidate_words):
+            raise RuntimeError(
+                f"{output_path} has more lines than the candidate list; "
+                "rerun with --force"
+            )
         print(f"Phase 2 resuming from line {existing_lines}")
 
     if force and os.path.exists(output_path):
@@ -238,7 +257,10 @@ def phase2_compute_neighbors(candidates_data: dict, force: bool = False) -> str:
         else:
             skipped += 1
     if skipped:
-        print(f"  Warning: {skipped} candidates not in vocabulary (skipped)")
+        raise RuntimeError(
+            f"{skipped} candidate(s) have no embedding vector; "
+            "regenerate phase 1 or the embeddings before phase 2"
+        )
 
     print(
         f"  Processing {len(candidate_indices):,} candidates in batches of {NEIGHBOR_BATCH_SIZE}"
@@ -263,9 +285,8 @@ def phase2_compute_neighbors(candidates_data: dict, force: bool = False) -> str:
             for i, word in enumerate(batch_words):
                 scores = similarities[i]
                 # Get top-500 using argpartition (O(n) instead of O(n log n))
-                top_k_idx = np.argpartition(scores, -TOP_K_NEIGHBORS)[
-                    -TOP_K_NEIGHBORS:
-                ]
+                top_k = min(TOP_K_NEIGHBORS, len(scores))
+                top_k_idx = np.argpartition(scores, -top_k)[-top_k:]
                 # Sort the top-k by score descending
                 top_k_sorted = top_k_idx[np.argsort(scores[top_k_idx])[::-1]]
 
@@ -397,22 +418,30 @@ def _extract_status(exc: Exception) -> int:
 
 
 def _call_gemini_eval(
-    session: requests.Session, api_key: str, prompt: str, n_words: int
+    session: requests.Session,
+    api_key: str,
+    prompt: str,
+    expected_words: list[str],
 ) -> list[dict]:
     """Call Gemini to evaluate a batch of candidates."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    n_words = len(expected_words)
 
     response_schema = {
         "type": "array",
         "items": {
             "type": "object",
             "properties": {
-                "word": {"type": "string"},
-                "commonality": {"type": "integer"},
-                "guessability": {"type": "integer"},
-                "neighbor_diversity": {"type": "integer"},
-                "specificity": {"type": "integer"},
-                "overall_score": {"type": "integer"},
+                "word": {"type": "string", "enum": expected_words},
+                "commonality": {"type": "integer", "minimum": 1, "maximum": 10},
+                "guessability": {"type": "integer", "minimum": 1, "maximum": 10},
+                "neighbor_diversity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                },
+                "specificity": {"type": "integer", "minimum": 1, "maximum": 10},
+                "overall_score": {"type": "integer", "minimum": 1, "maximum": 10},
                 "verdict": {"type": "string", "enum": ["APPROVE", "REJECT"]},
                 "reasoning": {"type": "string"},
             },
@@ -480,7 +509,7 @@ def _call_gemini_eval(
             if not isinstance(parsed, list):
                 raise RuntimeError("Response is not an array")
 
-            return parsed
+            return _validate_evaluations(parsed, expected_words)
 
         except Exception as e:
             last_error = e
@@ -494,15 +523,69 @@ def _call_gemini_eval(
     raise RuntimeError(f"Eval failed after {MAX_RETRIES} attempts: {last_error}")
 
 
+def _validate_evaluations(
+    evaluations: list[dict], expected_words: list[str]
+) -> list[dict]:
+    """Require exactly one well-formed evaluation for every requested word."""
+    if len(evaluations) != len(expected_words):
+        raise RuntimeError(
+            f"Expected {len(expected_words)} evaluations, got {len(evaluations)}"
+        )
+
+    by_word: dict[str, dict] = {}
+    score_fields = (
+        "commonality",
+        "guessability",
+        "neighbor_diversity",
+        "specificity",
+        "overall_score",
+    )
+    for evaluation in evaluations:
+        if not isinstance(evaluation, dict):
+            raise RuntimeError("Evaluation response contains a non-object item")
+        word = evaluation.get("word")
+        if not isinstance(word, str) or word in by_word:
+            raise RuntimeError(f"Invalid or duplicate evaluation word: {word!r}")
+        for field in score_fields:
+            score = evaluation.get(field)
+            if (
+                not isinstance(score, int)
+                or isinstance(score, bool)
+                or not 1 <= score <= 10
+            ):
+                raise RuntimeError(
+                    f"Invalid {field} for {word!r}: expected an integer from 1 to 10"
+                )
+        if evaluation.get("verdict") not in {"APPROVE", "REJECT"}:
+            raise RuntimeError(f"Invalid verdict for {word!r}")
+        if not isinstance(evaluation.get("reasoning"), str):
+            raise RuntimeError(f"Invalid reasoning for {word!r}")
+        by_word[word] = evaluation
+
+    expected_set = set(expected_words)
+    actual_set = set(by_word)
+    if actual_set != expected_set:
+        missing = sorted(expected_set - actual_set)
+        unexpected = sorted(actual_set - expected_set)
+        raise RuntimeError(
+            f"Evaluation word mismatch: missing={missing}, unexpected={unexpected}"
+        )
+
+    return [by_word[word] for word in expected_words]
+
+
 def _eval_batch_worker(
-    session: requests.Session,
     api_key: str,
     batch_idx: int,
     batch: list[dict],
 ) -> tuple[int, list[dict]]:
     """Worker that evaluates a single batch. Returns (batch_idx, evaluations)."""
     prompt = _build_eval_prompt(batch)
-    evaluations = _call_gemini_eval(session, api_key, prompt, len(batch))
+    expected_words = [item["word"] for item in batch]
+    with requests.Session() as session:
+        evaluations = _call_gemini_eval(
+            session, api_key, prompt, expected_words
+        )
     return batch_idx, evaluations
 
 
@@ -518,11 +601,25 @@ def phase3_llm_evaluation(
     report_path = EVAL_REPORT_PATH()
     checkpoint_path = EVAL_CHECKPOINT_PATH()
 
-    if os.path.exists(output_path) and not force:
-        print(f"Phase 3 output exists: {output_path}")
-        print("  Use --force to regenerate")
+    if (
+        os.path.exists(output_path)
+        and not os.path.exists(checkpoint_path)
+        and not force
+    ):
         with open(output_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            existing_output = json.load(f)
+        requested_total = limit or len(candidates_data["candidates"])
+        evaluated_total = existing_output.get("stats", {}).get(
+            "total_evaluated", 0
+        )
+        if evaluated_total >= requested_total:
+            print(f"Phase 3 output exists: {output_path}")
+            print("  Use --force to regenerate")
+            return existing_output
+        print(
+            f"Phase 3 output is incomplete ({evaluated_total:,}/"
+            f"{requested_total:,}); resuming"
+        )
 
     print("\n=== Phase 3: LLM Evaluation ===\n")
 
@@ -546,6 +643,7 @@ def phase3_llm_evaluation(
     eval_words = [w for w in candidate_words if w in word_neighbors]
     if limit:
         eval_words = eval_words[:limit]
+    eval_word_set = set(eval_words)
     print(f"  Words to evaluate: {len(eval_words):,}")
 
     # Load checkpoint
@@ -553,12 +651,16 @@ def phase3_llm_evaluation(
     if os.path.exists(checkpoint_path) and not force:
         with open(checkpoint_path, "r", encoding="utf-8") as f:
             checkpoint = json.load(f)
-            evaluated = {e["word"]: e for e in checkpoint.get("evaluations", [])}
+            evaluated = {
+                e["word"]: e
+                for e in checkpoint.get("evaluations", [])
+                if e.get("word") in eval_word_set
+            }
         print(f"  Resuming: {len(evaluated):,} already evaluated")
 
     if force:
-        # Clear checkpoint and report
-        for p in [checkpoint_path, report_path]:
+        # Clear prior final/checkpoint/report output before a full rerun.
+        for p in [output_path, checkpoint_path, report_path]:
             if os.path.exists(p):
                 os.remove(p)
 
@@ -568,7 +670,8 @@ def phase3_llm_evaluation(
         print("  All words already evaluated!")
     else:
         print(
-            f"  Remaining: {len(remaining):,} words in {len(remaining) // EVAL_BATCH_SIZE + 1} batches"
+            f"  Remaining: {len(remaining):,} words in "
+            f"{(len(remaining) + EVAL_BATCH_SIZE - 1) // EVAL_BATCH_SIZE} batches"
         )
 
         batches = []
@@ -579,14 +682,13 @@ def phase3_llm_evaluation(
             ]
             batches.append(batch)
 
-        session = requests.Session()
         progress = tqdm(total=len(remaining), desc="Evaluating", unit="word")
 
         with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_EVAL) as executor:
             futures = {}
             for batch_idx, batch in enumerate(batches):
                 future = executor.submit(
-                    _eval_batch_worker, session, api_key, batch_idx, batch
+                    _eval_batch_worker, api_key, batch_idx, batch
                 )
                 futures[future] = (batch_idx, batch)
                 time.sleep(RATE_LIMIT_DELAY / MAX_CONCURRENT_EVAL)
@@ -625,8 +727,22 @@ def phase3_llm_evaluation(
 
         progress.close()
 
+    missing = [w for w in eval_words if w not in evaluated]
+    if missing:
+        if not os.path.exists(checkpoint_path):
+            with open(checkpoint_path, "w", encoding="utf-8") as f_cp:
+                json.dump(
+                    {"evaluations": list(evaluated.values())},
+                    f_cp,
+                    ensure_ascii=False,
+                )
+        raise RuntimeError(
+            f"Evaluation incomplete: {len(missing)} word(s) remain, "
+            f"including {missing[:10]}. Re-run phase 3 to resume."
+        )
+
     # Build final output
-    all_evals = list(evaluated.values())
+    all_evals = [evaluated[word] for word in eval_words]
     approved = [
         e
         for e in all_evals
@@ -667,7 +783,7 @@ def phase3_llm_evaluation(
         json.dump(result, f, ensure_ascii=False, indent=2)
 
     # Clean up checkpoint on success
-    if os.path.exists(checkpoint_path) and not remaining:
+    if os.path.exists(checkpoint_path):
         os.remove(checkpoint_path)
 
     print(f"\n  Total evaluated: {len(all_evals):,}")

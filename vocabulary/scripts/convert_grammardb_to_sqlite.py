@@ -308,8 +308,12 @@ def print_statistics(conn):
     """)
     with_stress, without_stress = cursor.fetchone()
     total = with_stress + without_stress
-    print(f"Forms with stress markers:    {with_stress:>10,} ({100*with_stress/total:.1f}%)")
-    print(f"Forms without stress markers: {without_stress:>10,} ({100*without_stress/total:.1f}%)")
+    if total:
+        print(f"Forms with stress markers:    {with_stress:>10,} ({100*with_stress/total:.1f}%)")
+        print(f"Forms without stress markers: {without_stress:>10,} ({100*without_stress/total:.1f}%)")
+    else:
+        print("Forms with stress markers:             0")
+        print("Forms without stress markers:          0")
 
     print("="*60 + "\n")
 
@@ -322,62 +326,76 @@ def main():
     data_dir = repo_root / 'vocabulary' / 'data'
     grammardb_dir = repo_root / 'sources' / 'grammardb'
     db_path = data_dir / 'grammardb.sqlite3'
+    temp_db_path = data_dir / 'grammardb.sqlite3.tmp'
+
+    # Validate the external source before touching the expensive existing cache.
+    xml_files = sorted(glob.glob(str(grammardb_dir / '*.xml')))
+    if not xml_files:
+        raise FileNotFoundError(
+            f"No GrammarDB XML files found in {grammardb_dir}. "
+            "Install a release as described in README.md."
+        )
 
     # Create data directory if needed
-    data_dir.mkdir(exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Remove existing database
-    if db_path.exists():
-        print(f"Removing existing database: {db_path}")
-        db_path.unlink()
+    for stale_path in (
+        temp_db_path,
+        Path(f"{temp_db_path}-wal"),
+        Path(f"{temp_db_path}-shm"),
+    ):
+        stale_path.unlink(missing_ok=True)
 
-    print(f"Creating new database: {db_path}")
+    print(f"Building temporary database: {temp_db_path}")
     print(f"Source directory: {grammardb_dir}")
     print()
 
-    # Create database
-    conn = create_database(str(db_path))
+    conn = create_database(str(temp_db_path))
 
-    # Process XML files
-    xml_files = sorted(glob.glob(str(grammardb_dir / '*.xml')))
-    print(f"Found {len(xml_files)} XML files to process\n")
+    try:
+        print(f"Found {len(xml_files)} XML files to process\n")
 
-    for xml_file in xml_files:
-        process_xml_file(conn, xml_file)
+        for xml_file in xml_files:
+            process_xml_file(conn, xml_file)
 
-    # Process spellchecker
-    process_spellchecker(conn, str(grammardb_dir))
+        # Process spellchecker
+        process_spellchecker(conn, str(grammardb_dir))
 
-    # Create indexes
-    create_indexes(conn)
+        # Create indexes
+        create_indexes(conn)
 
-    # Re-enable synchronous mode
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA synchronous=FULL")
+        # Re-enable synchronous mode
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA synchronous=FULL")
 
-    # Optimize database
-    print("\nOptimizing database (VACUUM)...")
-    cursor.execute("VACUUM")
+        # Optimize database
+        print("\nOptimizing database (VACUUM)...")
+        cursor.execute("VACUUM")
 
-    print("Updating query planner statistics (ANALYZE)...")
-    cursor.execute("ANALYZE")
+        print("Updating query planner statistics (ANALYZE)...")
+        cursor.execute("ANALYZE")
 
-    # Print statistics
-    print_statistics(conn)
+        # Print statistics
+        print_statistics(conn)
 
-    # Integrity check
-    print("Running integrity check...")
-    cursor.execute("PRAGMA integrity_check")
-    result = cursor.fetchone()[0]
-    if result == 'ok':
+        # Integrity check
+        print("Running integrity check...")
+        cursor.execute("PRAGMA integrity_check")
+        result = cursor.fetchone()[0]
+        if result != 'ok':
+            raise RuntimeError(f"Database integrity check failed: {result}")
         print("✓ Database integrity check passed")
-    else:
-        print(f"✗ Database integrity check failed: {result}")
 
-    # Close connection
+        # Checkpoint the temporary WAL before the atomic replacement.
+        conn.commit()
+        cursor.execute("PRAGMA journal_mode=DELETE").fetchone()
+    except Exception:
+        conn.close()
+        raise
+
     conn.close()
+    temp_db_path.replace(db_path)
 
-    # Print final database size
     db_size_mb = db_path.stat().st_size / (1024 * 1024)
     print(f"\nDatabase created successfully: {db_path}")
     print(f"Final size: {db_size_mb:.1f} MB")

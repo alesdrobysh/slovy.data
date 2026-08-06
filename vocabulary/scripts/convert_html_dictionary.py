@@ -14,7 +14,7 @@ def extract_stress(text):
 
 
 def clean_headword(text):
-    """Remove all stress markers and diacritics from headword."""
+    """Normalize stress marks, apostrophes, and compatibility characters."""
     # Remove stress markers
     clean = text.replace("+", "")
 
@@ -22,8 +22,10 @@ def clean_headword(text):
     # Remove combining acute accent (U+0301) - stress mark in Unicode
     clean = clean.replace("\u0301", "")  # Unicode combining acute accent
 
-    # Also handle the regular apostrophe/stress mark
-    clean = clean.replace("'", "")  # Standard apostrophe
+    # Normalize apostrophe variants without removing this Belarusian letter mark.
+    clean = (
+        clean.replace("’", "'").replace("ʼ", "'").replace("`", "'").lower()
+    )
 
     # Normalize Belarusian characters
     diacritic_mapping = {
@@ -201,34 +203,51 @@ def main():
     repo_root = script_dir.parent.parent
     data_dir = repo_root / "vocabulary" / "data"
     db_path = data_dir / "dictionary.sqlite3"
+    temp_db_path = data_dir / "dictionary.sqlite3.tmp"
     html_path = repo_root / "sources" / "slouniki" / "tsblm2022" / "tsblm2022.html"
 
-    if not db_path.parent.exists():
-        db_path.parent.mkdir(parents=True)
+    if not html_path.is_file():
+        raise FileNotFoundError(f"Dictionary source not found: {html_path}")
 
-    if db_path.exists():
-        print(f"Removing existing database: {db_path}")
-        db_path.unlink()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    for stale_path in (
+        temp_db_path,
+        Path(f"{temp_db_path}-wal"),
+        Path(f"{temp_db_path}-shm"),
+    ):
+        stale_path.unlink(missing_ok=True)
 
-    print(f"Creating new database: {db_path}")
-    conn = create_dictionary_database(db_path)
+    print(f"Building temporary database: {temp_db_path}")
+    conn = create_dictionary_database(temp_db_path)
 
-    print("Parsing HTML dictionary...")
-    entries = parse_html_dictionary(html_path)
-    print(f"Found {len(entries)} dictionary entries")
+    try:
+        print("Parsing HTML dictionary...")
+        entries = parse_html_dictionary(html_path)
+        print(f"Found {len(entries)} dictionary entries")
+        if not entries:
+            raise RuntimeError(f"No dictionary entries found in {html_path}")
 
-    print("Inserting entries into database...")
-    insert_entries(conn, entries)
+        print("Inserting entries into database...")
+        insert_entries(conn, entries)
 
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM dictionary_entries")
-    count = cursor.fetchone()[0]
-    print(f"Successfully inserted {count} dictionary entries")
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM dictionary_entries")
+        count = cursor.fetchone()[0]
+        print(f"Successfully inserted {count} dictionary entries")
 
-    cursor.execute("PRAGMA synchronous=FULL")
-    cursor.execute("VACUUM")
+        cursor.execute("PRAGMA synchronous=FULL")
+        cursor.execute("VACUUM")
+        integrity = cursor.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise RuntimeError(f"Database integrity check failed: {integrity}")
+        conn.commit()
+        cursor.execute("PRAGMA journal_mode=DELETE").fetchone()
+    except Exception:
+        conn.close()
+        raise
 
     conn.close()
+    temp_db_path.replace(db_path)
 
     db_size_mb = db_path.stat().st_size / (1024 * 1024)
     print(f"Database created successfully: {db_path}")

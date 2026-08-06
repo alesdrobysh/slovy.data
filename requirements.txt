@@ -1,5 +1,4 @@
 beautifulsoup4
-google-generativeai
 numpy
 requests
 scikit-learn

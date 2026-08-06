@@ -103,14 +103,17 @@ KNOWN_TOPONYMS = {
 
 
 def normalize_headword(text: str) -> str:
-    """Normalize a headword: strip stress marks (U+0301), lowercase, strip trailing '!'.
+    """Normalize stress marks, apostrophes, case, and trailing exclamation marks.
 
     Only removes combining acute accent (stress marks used in dictionaries).
     Preserves other combining chars that form real letters: й (U+0306), ё (U+0308), ў (U+0306).
     """
     nfd = unicodedata.normalize("NFD", text)
     stripped = "".join(c for c in nfd if c != "\u0301")
-    return unicodedata.normalize("NFC", stripped).lower().rstrip("!")
+    normalized = unicodedata.normalize("NFC", stripped).lower().rstrip("!")
+    return (
+        normalized.replace("’", "'").replace("ʼ", "'").replace("`", "'")
+    )
 
 
 # ---------------------------------------------------------------------------

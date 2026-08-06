@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 
-const DATA_DIR = path.join(__dirname, "..", "output", "data");
+const DATA_DIR = path.join(__dirname, "..", "pobach", "data");
 
 function normalizeWord(word) {
   return word

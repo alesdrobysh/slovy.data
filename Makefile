@@ -4,6 +4,7 @@
 PYTHON   := venv/bin/python
 DIMS     ?= 384
 WORD     ?= слова
+GAME_DIR ?= ../slovy.games
 
 .DEFAULT_GOAL := help
 
@@ -14,12 +15,14 @@ help:
 	@echo ""
 	@echo "Setup:"
 	@echo "  make setup              create venv, install deps, init slouniki submodule"
+	@echo "  make test               run pipeline regression tests"
 	@echo "  make validate           verify versioned data integrity"
+	@echo "  make verify-game        require versioned data to match ../slovy.games byte-for-byte"
 	@echo ""
 	@echo "Pobach:"
 	@echo "  make embed              BE→EN translate + embed new words (needs POBACH_GEMINI_API_KEY)"
 	@echo "  make compress [DIMS=384]  PCA + Int8 quantize → output/gemini_translated_compressed/"
-	@echo "  make targets            regenerate target pool (LLM, needs API key)"
+	@echo "  make targets            score target candidates (LLM, needs API key)"
 	@echo "  make check WORD=клон    show semantic neighbors of a word"
 	@echo "  make umap               2D UMAP coords → output/.../coords.bin"
 	@echo ""
@@ -27,20 +30,23 @@ help:
 	@echo "  make puzzles            generate puzzles → output/spelling_bee/"
 	@echo ""
 	@echo "Vocabulary (one-time source builds):"
-	@echo "  make db                 build SQLite DBs from sources/ (grammardb + klyshka)"
+	@echo "  make db                 build SQLite DBs from sources/ (GrammarDB + tsblm2022)"
 	@echo ""
 	@echo "Publishing (to the versioned dirs; deploying to ../slovy.games is manual):"
 	@echo "  make publish [DIMS=384] copy current outputs → pobach/data + valoshka/data"
+	@echo "  make deploy [GAME_DIR=../slovy.games] copy validated data into the game checkout"
 	@echo ""
 	@echo "  make clean              remove __pycache__"
 
 ## setup: create venv, install dependencies, init submodules
 .PHONY: setup
 setup:
-	python3.13 -m venv venv
+	python3 -m venv venv
 	venv/bin/pip install --upgrade pip
 	venv/bin/pip install -r requirements.txt
 	git submodule update --init --recursive
+	git -C sources/slouniki sparse-checkout init --cone
+	git -C sources/slouniki sparse-checkout set brs beldeu tsblm2022
 	@echo ""
 	@echo "✅ Setup complete. Place a GrammarDB release at sources/grammardb (see README)."
 
@@ -48,6 +54,16 @@ setup:
 .PHONY: validate
 validate:
 	$(PYTHON) tools/validate_data.py
+
+## test: run pipeline regression tests
+.PHONY: test
+test:
+	$(PYTHON) -m unittest discover -s tests -v
+
+## verify-game: compare versioned artifacts with the slovy.games checkout
+.PHONY: verify-game
+verify-game: validate
+	$(PYTHON) tools/verify_consumer_data.py --game-dir "$(GAME_DIR)"
 
 ## embed: translate + embed new vocabulary words (incremental, uses Gemini API)
 .PHONY: embed
@@ -59,7 +75,7 @@ embed:
 compress:
 	$(PYTHON) pobach/scripts/compress_gemini_embeddings.py $(DIMS)
 
-## targets: regenerate the Pobach target pool (LLM curation)
+## targets: score Pobach target candidates (final pool curation is intentional/manual)
 .PHONY: targets
 targets:
 	$(PYTHON) pobach/scripts/generate_targets.py
@@ -93,9 +109,17 @@ publish:
 	cp output/spelling_bee/puzzles.json valoshka/data/
 	$(PYTHON) tools/validate_data.py
 	@echo ""
-	@echo "📦 Published. Deploy manually when ready:"
-	@echo "   cp pobach/data/* ../slovy.games/src/data/"
-	@echo "   cp valoshka/data/puzzles.json ../slovy.games/src/games/valoshka/data/"
+	@echo "📦 Published. Deploy when ready:"
+	@echo "   make deploy GAME_DIR=../slovy.games"
+
+## deploy: validate and copy versioned artifacts into a slovy.games checkout
+.PHONY: deploy
+deploy: validate
+	test -d "$(GAME_DIR)/src/data"
+	test -d "$(GAME_DIR)/src/games/valoshka/data"
+	cp pobach/data/vectors.bin pobach/data/words.json pobach/data/targets.json "$(GAME_DIR)/src/data/"
+	cp valoshka/data/puzzles.json "$(GAME_DIR)/src/games/valoshka/data/"
+	$(PYTHON) tools/verify_consumer_data.py --game-dir "$(GAME_DIR)"
 
 ## clean: remove __pycache__
 .PHONY: clean

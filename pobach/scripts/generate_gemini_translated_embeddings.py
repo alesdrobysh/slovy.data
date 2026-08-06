@@ -45,7 +45,6 @@ PATHS = {
 
 TRANSLATION_BATCH_SIZE = 50
 EMBEDDING_BATCH_SIZE = 100
-CHECKPOINT_INTERVAL = 5  # save every N translation batches
 RATE_LIMIT_DELAY = 0.5  # seconds between batches
 MAX_CONCURRENT_TRANSLATIONS = 5  # parallel translation requests
 
@@ -123,6 +122,14 @@ EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_TASK_TYPE = "SEMANTIC_SIMILARITY"
 EMBEDDING_MAX_RETRIES = 3
 EMBEDDING_TIMEOUT = 90  # seconds
+
+
+class GeminiClientError(RuntimeError):
+    """A permanent Gemini request error that must not be retried."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _retry_delay(attempt: int, status: int) -> float:
@@ -218,7 +225,9 @@ def translate_batch(
                 status = resp.status_code
                 # Client errors (except 429) — don't retry
                 if 400 <= status < 500 and status != 429:
-                    raise RuntimeError(f"Client error ({status}): {resp.text}")
+                    raise GeminiClientError(
+                        status, f"Client error ({status}): {resp.text}"
+                    )
                 raise RuntimeError(f"API error ({status}): {resp.text[:200]}")
 
             data = resp.json()
@@ -247,6 +256,8 @@ def translate_batch(
                 )
             return translations
 
+        except GeminiClientError:
+            raise
         except Exception as e:
             last_error = e
             status = getattr(e, "status_code", 0) or _extract_status(e)
@@ -299,6 +310,8 @@ def _translate_batch_with_fallback(
         if len(result) != len(words):
             raise RuntimeError("count mismatch")
         return batch_idx, result
+    except GeminiClientError:
+        raise
     except RuntimeError:
         print(
             f"  ⚠️  Batch {batch_idx} failed, retrying {len(words)} words individually..."
@@ -391,7 +404,9 @@ def generate_embedding_batch(
             if not resp.ok:
                 status = resp.status_code
                 if 400 <= status < 500 and status != 429:
-                    raise RuntimeError(f"Client error ({status}): {resp.text}")
+                    raise GeminiClientError(
+                        status, f"Client error ({status}): {resp.text}"
+                    )
                 raise RuntimeError(f"API error ({status}): {resp.text[:200]}")
 
             data = resp.json()
@@ -403,6 +418,18 @@ def generate_embedding_batch(
                 values = emb.get("values")
                 if not isinstance(values, list):
                     raise RuntimeError(f"Invalid embedding at index {idx}")
+                if len(values) != EMBEDDING_DIMS:
+                    raise RuntimeError(
+                        f"Embedding {idx} has {len(values)} dimensions; "
+                        f"expected {EMBEDDING_DIMS}"
+                    )
+                if not all(
+                    isinstance(value, (int, float)) and math.isfinite(value)
+                    for value in values
+                ):
+                    raise RuntimeError(
+                        f"Embedding {idx} contains a non-finite/non-numeric value"
+                    )
                 embeddings.append(values)
 
             if len(embeddings) != len(words):
@@ -411,6 +438,8 @@ def generate_embedding_batch(
                 )
             return embeddings
 
+        except GeminiClientError:
+            raise
         except Exception as e:
             last_error = e
             status = getattr(e, "status_code", 0) or _extract_status(e)
@@ -452,10 +481,13 @@ def l2_normalize(embeddings: list[list[float]]) -> list[list[float]]:
 
 
 def normalize_headword(text: str) -> str:
-    """Normalize a dictionary headword: strip stress marks, lowercase."""
+    """Normalize a dictionary headword: strip stress and normalize apostrophes."""
     nfd = unicodedata.normalize("NFD", text)
     stripped = "".join(c for c in nfd if c != "\u0301")
-    return unicodedata.normalize("NFC", stripped).lower().rstrip("!")
+    normalized = unicodedata.normalize("NFC", stripped).lower().rstrip("!")
+    return (
+        normalized.replace("’", "'").replace("ʼ", "'").replace("`", "'")
+    )
 
 
 def parse_brs_headwords(path: str) -> set[str]:
@@ -628,12 +660,14 @@ def save_checkpoint(
     translations: list[str],
     embeddings: list[list[float]],
     last_index: int,
+    filtered_words: list[str] | None = None,
 ) -> None:
     os.makedirs(PATHS["checkpoint_dir"], exist_ok=True)
 
     meta = {
         "belarusianWords": be_words,
         "translations": translations,
+        "filteredWords": filtered_words or [],
         "lastIndex": last_index,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -645,6 +679,10 @@ def save_checkpoint(
     if embeddings:
         arr = np.array(embeddings, dtype=np.float32)
         arr.tofile(os.path.join(PATHS["checkpoint_dir"], "embeddings.bin"))
+    else:
+        embeddings_path = os.path.join(PATHS["checkpoint_dir"], "embeddings.bin")
+        if os.path.exists(embeddings_path):
+            os.remove(embeddings_path)
 
 
 def load_checkpoint() -> dict | None:
@@ -666,6 +704,7 @@ def load_checkpoint() -> dict | None:
         "belarusianWords": meta["belarusianWords"],
         "translations": meta["translations"],
         "embeddings": embeddings,
+        "filteredWords": meta.get("filteredWords", []),
         "lastIndex": meta["lastIndex"],
     }
 
@@ -708,7 +747,14 @@ def _load_existing_output() -> dict | None:
     with open(trans_path, "r", encoding="utf-8") as f:
         translations = json.load(f)
 
-    arr = np.fromfile(emb_path, dtype=np.float32).reshape(-1, EMBEDDING_DIMS)
+    raw = np.fromfile(emb_path, dtype=np.float32)
+    if raw.size % EMBEDDING_DIMS:
+        print(
+            f"  ⚠️  Existing embedding file has {raw.size:,} values, which is "
+            f"not divisible by {EMBEDDING_DIMS}; starting fresh"
+        )
+        return None
+    arr = raw.reshape(-1, EMBEDDING_DIMS)
     embeddings = arr.tolist()
 
     filtered: list[str] = []
@@ -717,12 +763,15 @@ def _load_existing_output() -> dict | None:
             filtered = json.load(f)
 
     if len(words) != len(translations) or len(words) != len(embeddings):
+        common_length = min(len(words), len(translations), len(embeddings))
         print(
             f"  ⚠️  Existing output size mismatch "
             f"(words={len(words)}, trans={len(translations)}, emb={len(embeddings)}), "
-            f"starting fresh"
+            f"recovering the common {common_length:,}-row prefix"
         )
-        return None
+        words = words[:common_length]
+        translations = translations[:common_length]
+        embeddings = embeddings[:common_length]
 
     return {
         "words": words,
@@ -749,7 +798,8 @@ def run_single_pass(
     common_nouns: set[str] | None = None,
     toponym_adjectives: set[str] | None = None,
     slouniki_words: set[str] | None = None,
-) -> tuple[list[str], list[str], list[list[float]], list[str]]:
+    prune_missing: bool = True,
+) -> tuple[list[str], list[str], list[list[float]], list[str], list[str]]:
     """Run translation + embedding incrementally.
 
     Detects already-processed words from checkpoint or existing output
@@ -759,18 +809,38 @@ def run_single_pass(
     proper nouns or toponym-derived adjectives in grammardb are skipped before
     translation and removed from existing data. slouniki_words allows keeping
     well-known proper nouns that have dictionary definitions.
-    Returns (be_words, translations, embeddings, grammardb_filtered_words).
+    When prune_missing is true, cached rows no longer present in words_to_use are
+    removed without re-embedding the retained rows.
+    Returns (
+        be_words,
+        translations,
+        embeddings,
+        grammardb_filtered_words,
+        all_filtered_words,
+    ).
     """
     grammardb_filtered: list[str] = []
 
     # Load existing state: checkpoint (crash recovery) > existing output > fresh start
     checkpoint = load_checkpoint()
 
-    if checkpoint and checkpoint["lastIndex"] > 0:
+    if checkpoint is not None:
         be_words: list[str] = checkpoint["belarusianWords"]
         translations: list[str] = checkpoint["translations"]
         embeddings: list[list[float]] = checkpoint["embeddings"]
-        processed_set = set(be_words)
+        if len(be_words) != len(translations) or len(embeddings) > len(translations):
+            raise RuntimeError(
+                "Checkpoint is inconsistent: "
+                f"words={len(be_words)}, translations={len(translations)}, "
+                f"embeddings={len(embeddings)}"
+            )
+        cached_filtered = set(checkpoint["filteredWords"])
+        if not cached_filtered:
+            filtered_path = os.path.join(PATHS["output_dir"], "filtered_words.json")
+            if os.path.exists(filtered_path):
+                with open(filtered_path, "r", encoding="utf-8") as f:
+                    cached_filtered = set(json.load(f))
+        processed_set = set(be_words) | cached_filtered
         print(
             f"\n📂 Loaded checkpoint ({len(be_words):,} words, "
             f"{len(embeddings):,} embeddings)"
@@ -781,7 +851,8 @@ def run_single_pass(
             be_words = existing["words"]
             translations = existing["translations"]
             embeddings = existing["embeddings"]
-            processed_set = set(be_words) | set(existing["filtered"])
+            cached_filtered = set(existing["filtered"])
+            processed_set = set(be_words) | cached_filtered
             print(
                 f"\n📂 Loaded existing output ({len(be_words):,} words, "
                 f"{len(existing['filtered']):,} filtered)"
@@ -790,7 +861,27 @@ def run_single_pass(
             be_words = []
             translations = []
             embeddings = []
+            cached_filtered = set()
             processed_set = set()
+
+    if prune_missing:
+        desired_words = set(words_to_use)
+        stale_indices = [
+            index for index, word in enumerate(be_words)
+            if word not in desired_words
+        ]
+        if stale_indices:
+            print(
+                f"   🧹 Removing {len(stale_indices)} cached word(s) no longer "
+                "present in the vocabulary"
+            )
+            for index in reversed(stale_indices):
+                be_words.pop(index)
+                translations.pop(index)
+                if index < len(embeddings):
+                    embeddings.pop(index)
+        cached_filtered.intersection_update(desired_words)
+        processed_set = set(be_words) | cached_filtered
 
     # If force_overrides is True, remove words in translation_overrides from the current state
     if force_overrides and translation_overrides:
@@ -807,16 +898,9 @@ def run_single_pass(
                 if idx < len(embeddings):
                     embeddings.pop(idx)
 
-            filtered_path = os.path.join(PATHS["output_dir"], "filtered_words.json")
-            if os.path.exists(filtered_path):
-                with open(filtered_path, "r") as f:
-                    filtered = json.load(f)
-                new_filtered = [w for w in filtered if w not in translation_overrides]
-                if len(new_filtered) != len(filtered):
-                    with open(filtered_path, "w") as f:
-                        json.dump(new_filtered, f, ensure_ascii=False, indent=2)
+            cached_filtered.difference_update(translation_overrides)
 
-            processed_set = set(be_words)
+            processed_set = set(be_words) | cached_filtered
 
     # Remove proper nouns from existing data (retroactive cleaning)
     _cn = common_nouns or set()
@@ -830,13 +914,14 @@ def run_single_pass(
         if pn_indices:
             removed = [be_words[i] for i in pn_indices]
             grammardb_filtered.extend(removed)
+            cached_filtered.update(removed)
             print(f"   🚫 Removing {len(pn_indices)} proper/toponym words from existing data")
             for idx in sorted(pn_indices, reverse=True):
                 be_words.pop(idx)
                 translations.pop(idx)
                 if idx < len(embeddings):
                     embeddings.pop(idx)
-            processed_set = set(be_words) | (processed_set - set(be_words))
+            processed_set = set(be_words) | cached_filtered
 
     # Find new words not yet processed
     new_words = [w for w in words_to_use if w not in processed_set]
@@ -847,12 +932,19 @@ def run_single_pass(
         pn_new = [w for w in new_words if is_proper_noun(w, _pn, _cn, _ta, _sw)]
         if pn_new:
             grammardb_filtered.extend(pn_new)
+            cached_filtered.update(pn_new)
             new_words = [w for w in new_words if not is_proper_noun(w, _pn, _cn, _ta, _sw)]
             print(f"   🚫 Pre-filtered {len(pn_new)} proper/toponym words from new words")
 
     if not new_words and len(embeddings) >= len(translations):
         print("\n✅ All words already processed!")
-        return be_words, translations, embeddings, grammardb_filtered
+        return (
+            be_words,
+            translations,
+            embeddings,
+            grammardb_filtered,
+            sorted(cached_filtered),
+        )
 
     # Phase 1: Translate only new words
     if new_words:
@@ -897,11 +989,34 @@ def run_single_pass(
             for w in new_words
         ]
 
-        be_words.extend(new_words)
-        translations.extend(new_translations)
+        accepted_pairs = [
+            (word, translation)
+            for word, translation in zip(new_words, new_translations)
+            if translation != "__filtered__"
+        ]
+        llm_filtered = [
+            word
+            for word, translation in zip(new_words, new_translations)
+            if translation == "__filtered__"
+        ]
+        cached_filtered.update(llm_filtered)
+        if llm_filtered:
+            print(
+                f"   🚫 Translation filter removed {len(llm_filtered)} word(s) "
+                "before embedding"
+            )
+
+        be_words.extend(word for word, _ in accepted_pairs)
+        translations.extend(translation for _, translation in accepted_pairs)
 
         # Save checkpoint preserving existing embeddings
-        save_checkpoint(be_words, translations, embeddings, len(be_words))
+        save_checkpoint(
+            be_words,
+            translations,
+            embeddings,
+            len(be_words),
+            sorted(cached_filtered),
+        )
 
     # Phase 2: Embed only translations that don't have embeddings yet
     n_cached = len(embeddings)
@@ -925,9 +1040,21 @@ def run_single_pass(
         embeddings.extend(l2_normalize(new_embeddings))
 
     # Final checkpoint
-    save_checkpoint(be_words, translations, embeddings, len(be_words))
+    save_checkpoint(
+        be_words,
+        translations,
+        embeddings,
+        len(be_words),
+        sorted(cached_filtered),
+    )
 
-    return be_words, translations, embeddings, grammardb_filtered
+    return (
+        be_words,
+        translations,
+        embeddings,
+        grammardb_filtered,
+        sorted(cached_filtered),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1069,10 +1196,6 @@ def main() -> None:
     print("=" * 70)
 
     api_key = os.environ.get("POBACH_GEMINI_API_KEY")
-    if not api_key:
-        print("❌ POBACH_GEMINI_API_KEY environment variable not set")
-        print("   export POBACH_GEMINI_API_KEY=your_key_here")
-        sys.exit(1)
 
     # Load definitions if provided
     definitions: dict[str, dict[str, str]] | None = None
@@ -1081,7 +1204,22 @@ def main() -> None:
             print(f"❌ Definitions file not found: {args.definitions}")
             sys.exit(1)
         with open(args.definitions, "r", encoding="utf-8") as f:
-            definitions = json.load(f)
+            raw_definitions = json.load(f)
+        if not isinstance(raw_definitions, dict):
+            print("❌ Definitions file must contain a JSON object")
+            sys.exit(1)
+        definitions = {}
+        for raw_word, entry in raw_definitions.items():
+            if not isinstance(raw_word, str) or not isinstance(entry, dict):
+                print("❌ Definitions must map word strings to definition objects")
+                sys.exit(1)
+            word = normalize_headword(raw_word)
+            if word in definitions:
+                print(
+                    f"❌ Definitions contain duplicate normalized word: {word}"
+                )
+                sys.exit(1)
+            definitions[word] = entry
         print(f"📚 Loaded {len(definitions):,} definitions from {args.definitions}")
 
     # Load manual translation overrides
@@ -1091,7 +1229,20 @@ def main() -> None:
             print(f"❌ Translations file not found: {args.translations}")
             sys.exit(1)
         with open(args.translations, "r", encoding="utf-8") as f:
-            translation_overrides = {k: v.lower() for k, v in json.load(f).items()}
+            raw_overrides = json.load(f)
+        if not isinstance(raw_overrides, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in raw_overrides.items()
+        ):
+            print("❌ Translations file must map word strings to translation strings")
+            sys.exit(1)
+        translation_overrides = {
+            normalize_headword(key): value.lower()
+            for key, value in raw_overrides.items()
+        }
+        if len(translation_overrides) != len(raw_overrides):
+            print("❌ Translations contain duplicate normalized words")
+            sys.exit(1)
         print(f"📋 Loaded {len(translation_overrides):,} manual translations from {args.translations}")
 
     # Parse temperatures
@@ -1111,7 +1262,24 @@ def main() -> None:
             print(f"❌ Vocabulary file not found: {vocab_path}")
             sys.exit(1)
         with open(vocab_path, "r", encoding="utf-8") as f:
-            all_words: list[str] = json.load(f)
+            raw_words = json.load(f)
+        if not isinstance(raw_words, list) or not all(
+            isinstance(word, str) for word in raw_words
+        ):
+            print("❌ Vocabulary file must contain a JSON array of strings")
+            sys.exit(1)
+        all_words = list(
+            dict.fromkeys(
+                normalized
+                for word in raw_words
+                if (normalized := normalize_headword(word))
+            )
+        )
+        if len(all_words) != len(raw_words):
+            print(
+                f"⚠️  Vocabulary normalization removed "
+                f"{len(raw_words) - len(all_words):,} empty/duplicate entries"
+            )
         vocab_source = vocab_path
 
     print(f"📖 Loaded {len(all_words):,} words from {vocab_source}")
@@ -1158,6 +1326,11 @@ def main() -> None:
         print("\n🏁 Dry run — exiting.")
         return
 
+    if not api_key:
+        print("❌ POBACH_GEMINI_API_KEY environment variable not set")
+        print("   export POBACH_GEMINI_API_KEY=your_key_here")
+        sys.exit(1)
+
     session = requests.Session()
 
     # Run the appropriate pipeline
@@ -1168,10 +1341,25 @@ def main() -> None:
         )
     else:
         temp = temperatures[0] if temperatures else 0
-        be_words, translations, embeddings, grammardb_filtered = run_single_pass(
-            session, api_key, words_to_use, temp, definitions, translation_overrides,
-            args.force_overrides, proper_nouns, common_nouns, toponym_adjectives,
-            slouniki_words
+        (
+            be_words,
+            translations,
+            embeddings,
+            grammardb_filtered,
+            cached_filtered,
+        ) = run_single_pass(
+            session,
+            api_key,
+            words_to_use,
+            temp,
+            definitions,
+            translation_overrides,
+            args.force_overrides,
+            proper_nouns,
+            common_nouns,
+            toponym_adjectives,
+            slouniki_words,
+            prune_missing=not bool(args.limit),
         )
 
     # Filter __FILTERED__ entries (only for single-pass; multi-temp already filters)
@@ -1180,7 +1368,7 @@ def main() -> None:
         filtered_be: list[str] = []
         filtered_trans: list[str] = []
         filtered_emb: list[list[float]] = []
-        removed_words: list[str] = list(grammardb_filtered)
+        removed_words_set = set(cached_filtered)
 
         for idx in range(len(be_words)):
             if translations[idx] != "__filtered__":
@@ -1188,7 +1376,9 @@ def main() -> None:
                 filtered_trans.append(translations[idx])
                 filtered_emb.append(embeddings[idx])
             else:
-                removed_words.append(be_words[idx])
+                removed_words_set.add(be_words[idx])
+
+        removed_words = sorted(removed_words_set)
 
         if grammardb_filtered:
             print(f"   Grammardb proper nouns removed: {len(grammardb_filtered)}")
@@ -1244,6 +1434,12 @@ def main() -> None:
         os.path.join(PATHS["output_dir"], "mapping.json"), "w", encoding="utf-8"
     ) as f:
         json.dump(mapping, f, ensure_ascii=False, indent=2)
+
+    # The final output is now durable; future incremental runs can load it directly.
+    for checkpoint_name in ("checkpoint.json", "embeddings.bin"):
+        checkpoint_path = os.path.join(PATHS["checkpoint_dir"], checkpoint_name)
+        if os.path.exists(checkpoint_path):
+            os.remove(checkpoint_path)
 
     print("\n✅ SUCCESS!")
     print(f"   Original vocabulary: {len(all_words):,} words")

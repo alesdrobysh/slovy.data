@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 Compress Gemini 768-dim embeddings for deployment:
-- Version A: 128 dims Int8 (~14 MB total) - рэкамендавана для дэплою
+- Version A: 128 dims Int8 (~14 MB total) - recommended for deployment
 - Version B: 256 dims Int8 (~26 MB total)
 - Version C: 384 dims Int8 (~39 MB total)
-- Version D: 512 dims Int8 (~51 MB total) - максімум для 50 MB ліміту
+- Version D: 512 dims Int8 (~51 MB total) - maximum for the 50 MB limit
 
-Усе версіі выкарыстоўваюць PCA + L2 normalization + Int8 quantization
+All versions use PCA + L2 normalization + Int8 quantization.
 """
 
 import json
@@ -22,7 +22,7 @@ PATHS = {
     "output_base": "output/gemini_translated_compressed",
 }
 
-# Даступныя версіі
+# Available versions
 VERSIONS = {
     "128": {"dimensions": 128, "desc": "Малы памер, добрая якасць (~14 MB)"},
     "256": {"dimensions": 256, "desc": "Сярэдні памер, лепшая якасць (~26 MB)"},
@@ -44,6 +44,10 @@ def load_gemini_embeddings():
     words_path = os.path.join(PATHS["input_dir"], "words.json")
     with open(words_path, "r", encoding="utf-8") as f:
         words = json.load(f)
+    if not isinstance(words, list) or not all(isinstance(word, str) for word in words):
+        raise ValueError(f"{words_path} must contain a JSON array of strings")
+    if len(words) != len(set(words)):
+        raise ValueError(f"{words_path} contains duplicate words")
 
     # Load embeddings (Float32, 768 dims)
     embeddings_path = os.path.join(PATHS["input_dir"], f"embeddings_{INPUT_DIMS}.bin")
@@ -51,10 +55,21 @@ def load_gemini_embeddings():
     if not os.path.exists(embeddings_path):
         print(f"❌ Памылка: Файл {embeddings_path} не знойдзены!")
         print(f"   Спачатку згенеруйце Gemini embeddings:")
-        print(f"   npm run generate-gemini")
+        print("   make embed")
         sys.exit(1)
 
-    embeddings = np.fromfile(embeddings_path, dtype=np.float32).reshape(-1, INPUT_DIMS)
+    raw = np.fromfile(embeddings_path, dtype=np.float32)
+    if raw.size % INPUT_DIMS:
+        raise ValueError(
+            f"{embeddings_path} contains {raw.size:,} float32 values, "
+            f"which is not divisible by {INPUT_DIMS}"
+        )
+    embeddings = raw.reshape(-1, INPUT_DIMS)
+    if len(embeddings) != len(words):
+        raise ValueError(
+            f"Input count mismatch: {len(words):,} words but "
+            f"{len(embeddings):,} embeddings"
+        )
 
     print(f"   ✅ Загружана {len(words):,} embeddings ({INPUT_DIMS}D)")
     print(f"   Shape: {embeddings.shape}")
@@ -246,6 +261,7 @@ def break_vector_ties(quantized, normalized_float):
 
     seen = set()
     n_fixed = 0
+    unresolved = []
 
     for i in range(n_words):
         key = tuple(result[i])
@@ -280,8 +296,13 @@ def break_vector_ties(quantized, normalized_float):
                 result[i, dim] = old_val
 
         if not fixed:
-            print(f"  ⚠️  Could not break tie for word index {i}")
+            unresolved.append(i)
 
+    if unresolved:
+        raise RuntimeError(
+            f"Could not break {len(unresolved)} vector tie(s), "
+            f"including word indices {unresolved[:10]}"
+        )
     if n_fixed:
         print(f"   🔧 Fixed {n_fixed} duplicate vectors (±1 in best dimension)")
     else:
@@ -292,6 +313,19 @@ def break_vector_ties(quantized, normalized_float):
 
 def compress_embeddings(embeddings, target_dims, words=None):
     """PCA + Normalize + Morphological Spread + Quantize + Deduplicate pipeline"""
+    if embeddings.ndim != 2 or embeddings.shape[1] != INPUT_DIMS:
+        raise ValueError(
+            f"Expected an (n, {INPUT_DIMS}) embedding matrix, got {embeddings.shape}"
+        )
+    if target_dims > min(embeddings.shape):
+        raise ValueError(
+            f"PCA target {target_dims} exceeds min(input shape)={min(embeddings.shape)}"
+        )
+    if words is not None and len(words) != len(embeddings):
+        raise ValueError(
+            f"Word/vector count mismatch: {len(words)} words, "
+            f"{len(embeddings)} vectors"
+        )
     print(f"   📉 PCA: {INPUT_DIMS} → {target_dims} dimensions...")
 
     pca = PCA(n_components=target_dims)
@@ -408,11 +442,9 @@ def main():
 
     print("\n📋 Наступныя крокі:")
     if len(results) == 1:
-        output_dir = results[0]["output_dir"]
-        print(f"   1. Абнавіць апублікаваныя даныя:")
-        print(f"      cp {output_dir}/vectors.bin {output_dir}/words.json pobach/data/")
-        print(f"   2. Капіяваць у гульню (slovy.games):")
-        print(f"      cp pobach/data/* ../slovy.games/src/data/")
+        print("   1. Праверыць вынік: make check WORD=слова")
+        print("   2. Апублікаваць абодва наборы даных: make publish")
+        print("   3. Разгарнуць наўмысна: make deploy GAME_DIR=../slovy.games")
     else:
         print("   1. Выберыце версію для дэплою (рэкамендуецца 128d)")
         print("   2. Тэставайце якасць у CLI гульні")

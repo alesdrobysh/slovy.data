@@ -2,11 +2,11 @@
 """
 Belarusian Spelling Bee — Puzzle Generation Pipeline
 
-Generates daily puzzles from a curated word list (Klyshka synonym dictionary
-headwords + GrammarDB inflected forms).
+Generates daily puzzles from a curated word list (tsblm2022 dictionary
+headwords).
 
 Phases:
-  0: Build word list from Klyshka headwords + GrammarDB inflections
+  0: Build word list from tsblm2022 headwords
   1: Build bitmask index (≤7 unique letters, pangram sets)
   2: Evaluate all puzzle candidates (numpy vectorized)
   3: Filter & rank by quality
@@ -20,8 +20,8 @@ import argparse
 import json
 import os
 import re
-import sqlite3
 import sys
+from datetime import date, datetime, timedelta
 
 import numpy as np
 from bs4 import BeautifulSoup
@@ -35,11 +35,11 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 
 PATHS = {
-    "klyshka_html": os.path.join(ROOT_DIR, "sources", "slouniki", "tsblm2022", "tsblm2022.html"),
-    "grammar_db": os.path.join(ROOT_DIR, "vocabulary", "data", "grammardb.sqlite3"),
+    "dictionary_html": os.path.join(ROOT_DIR, "sources", "slouniki", "tsblm2022", "tsblm2022.html"),
     "forbidden_words": os.path.join(ROOT_DIR, "vocabulary", "data", "forbidden_words.txt"),
     "output_dir": os.path.join(ROOT_DIR, "output", "spelling_bee"),
 }
+DEFAULT_START_DATE = "2026-07-10"
 
 # ---------------------------------------------------------------------------
 # Belarusian alphabet & bitmask mapping
@@ -83,7 +83,7 @@ def mask_to_letters(mask: int) -> list[str]:
 
 
 def phase0_build_wordlist(force: bool = False) -> list[str]:
-    """Parse Klyshka headwords only (lemmas), filter, deduplicate."""
+    """Parse tsblm2022 headwords, filter, and deduplicate."""
     output_path = os.path.join(PATHS["output_dir"], "wordlist.json")
     if os.path.exists(output_path) and not force:
         print(f"Phase 0: Loading existing wordlist from {output_path}")
@@ -92,9 +92,9 @@ def phase0_build_wordlist(force: bool = False) -> list[str]:
 
     print("\n=== Phase 0: Build Word List ===\n")
 
-    # 1. Parse klyshka.html headwords
-    print("Parsing klyshka.html headwords...")
-    with open(PATHS["klyshka_html"], "r", encoding="utf-8") as f:
+    # 1. Parse tsblm2022 headwords
+    print("Parsing tsblm2022 headwords...")
+    with open(PATHS["dictionary_html"], "r", encoding="utf-8") as f:
         soup = BeautifulSoup(f, "html.parser")
 
     # Combining acute accent used for stress marks in tsblm2022
@@ -102,7 +102,15 @@ def phase0_build_wordlist(force: bool = False) -> list[str]:
 
     headwords = set()
     for tag in soup.find_all("strong", class_="hw"):
-        hw = tag.get_text().strip().lower().replace(STRESS_MARK, "")
+        hw = (
+            tag.get_text()
+            .strip()
+            .lower()
+            .replace(STRESS_MARK, "")
+            .replace("’", "'")
+            .replace("ʼ", "'")
+            .replace("`", "'")
+        )
         if hw:
             headwords.add(hw)
     print(f"  Headwords: {len(headwords):,}")
@@ -150,10 +158,10 @@ def phase0_build_wordlist(force: bool = False) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def phase1_build_index(words: list[str]) -> tuple[
-    np.ndarray, np.ndarray, list[str], list[int]
-]:
-    """Build bitmask index. Returns (word_masks, pangram_sets, answer_words, answer_masks)."""
+def phase1_build_index(
+    words: list[str],
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Build bitmask index. Returns (answer_masks, pangram_sets, answer_words)."""
     print("\n=== Phase 1: Build Bitmask Index ===\n")
 
     word_masks = []
@@ -183,7 +191,7 @@ def phase1_build_index(words: list[str]) -> tuple[
     print(f"  Distinct 7-letter sets (pangram sets): {len(pangram_sets):,}")
 
     answer_masks_np = np.array(answer_masks, dtype=np.uint32)
-    return answer_masks_np, pangram_sets, answer_words, answer_masks
+    return answer_masks_np, pangram_sets, answer_words
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +216,6 @@ def phase2_evaluate_candidates(
     answer_masks_np: np.ndarray,
     pangram_sets: np.ndarray,
     answer_words: list[str],
-    answer_masks_list: list[int],
     min_words: int,
     max_words: int,
     max_infinitive_ratio: float = 0.25,
@@ -369,19 +376,32 @@ def phase4_select_diverse(candidates: list[dict], count: int) -> list[dict]:
     print(f"  Selected: {len(selected):,} puzzles")
     if len(selected) < count:
         print(f"  Warning: only {len(selected)} diverse puzzles found (requested {count})")
-        # Relax constraint and fill remaining
+        # Relax the overlap constraint, but keep seven-letter sets unique.
         remaining_needed = count - len(selected)
-        selected_set_centers = {
-            (c["set_mask"], c["center"]) for c in selected
-        }
+        selected_mask_set = set(selected_masks)
         for candidate in candidates:
             if remaining_needed <= 0:
                 break
-            key = (candidate["set_mask"], candidate["center"])
-            if key not in selected_set_centers:
+            if candidate["set_mask"] not in selected_mask_set:
                 selected.append(candidate)
-                selected_set_centers.add(key)
+                selected_mask_set.add(candidate["set_mask"])
                 remaining_needed -= 1
+
+        # Only reuse a letter set if there are fewer unique sets than requested.
+        if remaining_needed:
+            selected_set_centers = {
+                (candidate["set_mask"], candidate["center"])
+                for candidate in selected
+            }
+            for candidate in candidates:
+                if remaining_needed <= 0:
+                    break
+                key = (candidate["set_mask"], candidate["center"])
+                if key not in selected_set_centers:
+                    selected.append(candidate)
+                    selected_set_centers.add(key)
+                    remaining_needed -= 1
+
         print(f"  After relaxed fill: {len(selected):,} puzzles")
 
     return selected
@@ -397,8 +417,6 @@ def phase5_output(
 ) -> None:
     """Write final JSON output files."""
     print("\n=== Phase 5: Output ===\n")
-
-    from datetime import datetime, timedelta
 
     base_date = datetime.strptime(start_date, "%Y-%m-%d")
 
@@ -472,7 +490,12 @@ def verify_puzzles(puzzles_path: str) -> bool:
     for i, puzzle in enumerate(puzzles):
         center = puzzle["center"]
         all_letters = set(puzzle["outer"]) | {center}
-        assert len(all_letters) == 7, f"Puzzle {i}: expected 7 letters, got {len(all_letters)}"
+        if len(all_letters) != 7:
+            print(
+                f"  ERROR puzzle {i}: expected 7 unique letters, "
+                f"got {len(all_letters)}"
+            )
+            errors += 1
 
         for word in puzzle["answers"]:
             letters_only = word.replace("'", "")
@@ -536,37 +559,59 @@ def verify_puzzles(puzzles_path: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return parsed
+
+
+def ratio(value: str) -> float:
+    parsed = float(value)
+    if not 0 <= parsed <= 1:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return parsed
+
+
+def iso_date(value: str) -> str:
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a valid YYYY-MM-DD date") from exc
+    return value
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Belarusian Spelling Bee puzzle generation pipeline"
     )
     parser.add_argument(
         "--count",
-        type=int,
+        type=positive_int,
         default=365,
         help="Number of puzzles to generate (default: 365)",
     )
     parser.add_argument(
         "--min-words",
-        type=int,
+        type=positive_int,
         default=20,
         help="Minimum answers per puzzle (default: 20)",
     )
     parser.add_argument(
         "--max-words",
-        type=int,
+        type=positive_int,
         default=100,
         help="Maximum answers per puzzle (default: 100)",
     )
     parser.add_argument(
         "--start-date",
-        type=str,
-        default="2026-01-01",
-        help="Start date for puzzle assignment (default: 2026-01-01)",
+        type=iso_date,
+        default=DEFAULT_START_DATE,
+        help=f"Start date for puzzle assignment (default: {DEFAULT_START_DATE})",
     )
     parser.add_argument(
         "--max-infinitive-ratio",
-        type=float,
+        type=ratio,
         default=0.25,
         help="Max fraction of answers that may be infinitives (-ць/-цца) (default: 0.25)",
     )
@@ -576,6 +621,8 @@ def main() -> None:
         help="Regenerate even if output exists",
     )
     args = parser.parse_args()
+    if args.min_words > args.max_words:
+        parser.error("--min-words cannot be greater than --max-words")
 
     print("Belarusian Spelling Bee — Puzzle Generation")
     print("=" * 50)
@@ -587,16 +634,13 @@ def main() -> None:
     print(f"\nWord list: {len(words):,} words")
 
     # Phase 1
-    answer_masks_np, pangram_sets, answer_words, answer_masks_list = (
-        phase1_build_index(words)
-    )
+    answer_masks_np, pangram_sets, answer_words = phase1_build_index(words)
 
     # Phase 2
     candidates = phase2_evaluate_candidates(
         answer_masks_np,
         pangram_sets,
         answer_words,
-        answer_masks_list,
         min_words=args.min_words,
         max_words=args.max_words,
         max_infinitive_ratio=args.max_infinitive_ratio,
@@ -611,13 +655,21 @@ def main() -> None:
 
     # Phase 4
     selected = phase4_select_diverse(ranked, count=args.count)
+    if len(selected) != args.count:
+        print(
+            f"\nUnable to generate the requested {args.count} puzzles; "
+            f"only {len(selected)} candidates were selected."
+        )
+        sys.exit(1)
 
     # Phase 5
     phase5_output(selected, args.start_date, len(words), len(candidates))
 
     # Verify
     puzzles_path = os.path.join(PATHS["output_dir"], "puzzles.json")
-    verify_puzzles(puzzles_path)
+    if not verify_puzzles(puzzles_path):
+        print("\nGenerated puzzle verification failed.")
+        sys.exit(1)
 
     print("\nDone.")
 

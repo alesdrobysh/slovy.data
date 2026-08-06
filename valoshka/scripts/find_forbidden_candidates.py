@@ -1,18 +1,18 @@
 """Find unusable words using grammardb + slouniki patterns.
 
-Produces vocabulary/data/forbidden_candidates.txt — ready to append to forbidden_words.txt.
-Also saves vocabulary/data/forbidden_candidates.json for review.
+Produces generated review reports under output/forbidden_candidates/.
 """
 
 import sqlite3
 import json
+import os
 import re
 from collections import defaultdict
 
 VOCAB_PATH = "output/ultimate_build/words.json"
 FORBIDDEN_PATH = "vocabulary/data/forbidden_words.txt"
-OUTPUT_TXT = "vocabulary/data/forbidden_candidates.txt"
-OUTPUT_JSON = "vocabulary/data/forbidden_candidates.json"
+OUTPUT_TXT = "output/forbidden_candidates/forbidden_candidates.txt"
+OUTPUT_JSON = "output/forbidden_candidates/forbidden_candidates.json"
 GRAMMARDB_PATH = "vocabulary/data/grammardb.sqlite3"
 DICTIONARY_PATH = "vocabulary/data/dictionary.sqlite3"
 
@@ -23,16 +23,12 @@ CONTENT = ("NC", "VI", "VT", "VD", "VX", "AQ")
 FUNCTION_TAGS = {"RX", "E", "W", "Z"}
 # Interjection
 INTERJECTION_TAG = "Y"
-# Pronoun/pronominal
-PRONOUN_TAGS = {"RN", "RV", "RS", "RM", "RG", "SN"}
 # Possessive adjective
 POSSESSIVE_ADJ = "APP"
 # Pure participle (passive/active, not also qualitative adjective)
 PARTICIPLE_TAGS = {"PPPP", "PPPM", "PPRM"}
 # Numeral prefixes
 NUMERAL_PREFIXES = ("M",)
-# Adverb tag
-ADVERB_TAG = "RA"
 # Relative adjective tag
 RELATIVE_ADJ = "ARP"
 
@@ -44,39 +40,47 @@ ETHNONYM_PATTERNS = [
     r"\b[Нн]асельніцтва\b", r"\b[Нн]ацыя\b",
     r"\b[Жж]ыхар[ыае]\b", r"\b[Пп]лемя\b",
 ]
+SQLITE_BATCH_SIZE = 900
 
 
 def load_set(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return {line.strip() for line in f if line.strip() and not line.startswith("#")}
 
 
 def load_vocab():
-    with open(VOCAB_PATH) as f:
+    with open(VOCAB_PATH, encoding="utf-8") as f:
         return json.load(f)
 
 
 def get_grammardb_tags(conn, words):
-    placeholders = ",".join("?" for _ in words)
-    cursor = conn.execute(
-        f"SELECT lemma_clean, tag FROM paradigms WHERE lemma_clean IN ({placeholders})",
-        words,
-    )
     result = defaultdict(set)
-    for lemma, tag in cursor:
-        result[lemma].add(tag)
+    for start in range(0, len(words), SQLITE_BATCH_SIZE):
+        batch = words[start : start + SQLITE_BATCH_SIZE]
+        placeholders = ",".join("?" for _ in batch)
+        cursor = conn.execute(
+            f"SELECT lemma_clean, tag FROM paradigms "
+            f"WHERE lemma_clean IN ({placeholders})",
+            batch,
+        )
+        for lemma, tag in cursor:
+            result[lemma].add(tag)
     return result
 
 
 def get_dictionary_data(conn, words):
-    placeholders = ",".join("?" for _ in words)
-    cursor = conn.execute(
-        f"SELECT headword_clean, part_of_speech, definition FROM dictionary_entries WHERE headword_clean IN ({placeholders})",
-        words,
-    )
     result = defaultdict(list)
-    for hw, pos, defn in cursor:
-        result[hw].append((pos or "", defn or ""))
+    for start in range(0, len(words), SQLITE_BATCH_SIZE):
+        batch = words[start : start + SQLITE_BATCH_SIZE]
+        placeholders = ",".join("?" for _ in batch)
+        cursor = conn.execute(
+            "SELECT headword_clean, part_of_speech, definition "
+            "FROM dictionary_entries "
+            f"WHERE headword_clean IN ({placeholders})",
+            batch,
+        )
+        for hw, pos, defn in cursor:
+            result[hw].append((pos or "", defn or ""))
     return result
 
 
@@ -85,6 +89,7 @@ def has_content_tag(tags):
 
 
 def main():
+    os.makedirs(os.path.dirname(OUTPUT_TXT), exist_ok=True)
     vocab = load_vocab()
     forbidden = load_set(FORBIDDEN_PATH)
     candidates = [w for w in vocab if w not in forbidden]
@@ -197,10 +202,12 @@ def main():
     print(f"RESULTS: {len(all_forbidden)} new forbidden candidates in {len(results)} categories")
     print(f"{'='*70}")
 
-    category_order = sorted(results.keys())
+    category_order = sorted(
+        results.keys(), key=lambda category: int(category.split("_", 1)[0])
+    )
     for cat in category_order:
         words = results[cat]
-        label = cat[2:]  # Strip "N_" prefix
+        label = cat.split("_", 1)[1]
         print(f"\n  {label}: {len(words)} words")
         for w, reason in words[:5]:
             print(f"    {w:24s}  {reason}")
@@ -210,7 +217,7 @@ def main():
     # Write output files
     with open(OUTPUT_TXT, "w", encoding="utf-8") as f:
         for cat in category_order:
-            label = cat[2:]
+            label = cat.split("_", 1)[1]
             words = results[cat]
             f.write(f"\n# {label} ({len(words)} words)\n")
             for w, reason in words:
