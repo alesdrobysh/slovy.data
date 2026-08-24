@@ -883,14 +883,33 @@ def run_single_pass(
         cached_filtered.intersection_update(desired_words)
         processed_set = set(be_words) | cached_filtered
 
-    # If force_overrides is True, remove words in translation_overrides from the current state
-    if force_overrides and translation_overrides:
-        words_to_purge = [w for w in translation_overrides.keys() if w in processed_set]
+    # Re-process cached words whose manual translation changed. A forced run also
+    # refreshes the embedding when the translation text itself is unchanged.
+    if translation_overrides:
+        cached_translation_by_word = dict(zip(be_words, translations))
+        words_to_purge = [
+            word
+            for word, override in translation_overrides.items()
+            if (
+                word in cached_filtered
+                or (
+                    word in cached_translation_by_word
+                    and (
+                        force_overrides
+                        or cached_translation_by_word[word] != override
+                    )
+                )
+            )
+        ]
         if words_to_purge:
-            print(f"   ♻️  Forcing re-processing of {len(words_to_purge)} overridden words")
+            action = "Forcing refresh of" if force_overrides else "Updating"
+            print(f"   ♻️  {action} {len(words_to_purge)} overridden words")
             be_indices = {w: i for i, w in enumerate(be_words)}
 
-            indices_to_remove = sorted([be_indices[w] for w in words_to_purge if w in be_indices], reverse=True)
+            indices_to_remove = sorted(
+                [be_indices[w] for w in words_to_purge if w in be_indices],
+                reverse=True,
+            )
 
             for idx in indices_to_remove:
                 be_words.pop(idx)

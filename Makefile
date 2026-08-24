@@ -68,7 +68,8 @@ verify-game: validate
 ## embed: translate + embed new vocabulary words (incremental, uses Gemini API)
 .PHONY: embed
 embed:
-	$(PYTHON) pobach/scripts/generate_gemini_translated_embeddings.py
+	$(PYTHON) pobach/scripts/generate_gemini_translated_embeddings.py \
+		--translations pobach/translation_overrides.json
 
 ## compress: PCA + Int8 quantization of the embeddings (DIMS=384)
 .PHONY: compress

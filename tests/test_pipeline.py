@@ -187,6 +187,56 @@ class EmbeddingPipelineTests(unittest.TestCase):
             self.assertEqual(result[0], ["слова"])
             self.assertEqual(result[4], ["назва"])
 
+    def test_changed_translation_override_reprocesses_cached_word(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            output_dir = root / "output"
+            checkpoint_dir = root / "checkpoint"
+            output_dir.mkdir()
+            (output_dir / "words.json").write_text(
+                json.dumps(["спружына", "вясна"]), encoding="utf-8"
+            )
+            (output_dir / "translations.json").write_text(
+                json.dumps(["spring", "spring"]), encoding="utf-8"
+            )
+            np.ones((2, embeddings.EMBEDDING_DIMS), dtype=np.float32).tofile(
+                output_dir / f"embeddings_{embeddings.EMBEDDING_DIMS}.bin"
+            )
+            replacement = [0.0] * embeddings.EMBEDDING_DIMS
+            replacement[0] = 1.0
+
+            with (
+                mock.patch.dict(
+                    embeddings.PATHS,
+                    {
+                        "output_dir": str(output_dir),
+                        "checkpoint_dir": str(checkpoint_dir),
+                    },
+                ),
+                mock.patch.object(
+                    embeddings,
+                    "generate_embedding_batch",
+                    return_value=[replacement],
+                ) as generate_embedding_batch,
+                mock.patch.object(embeddings, "tqdm", QuietProgress),
+            ):
+                result = embeddings.run_single_pass(
+                    requests.Session(),
+                    "unused",
+                    ["спружына", "вясна"],
+                    translation_overrides={
+                        "спружына": "coiled metal mechanical spring"
+                    },
+                )
+
+            self.assertEqual(result[0], ["вясна", "спружына"])
+            self.assertEqual(
+                result[1], ["spring", "coiled metal mechanical spring"]
+            )
+            generate_embedding_batch.assert_called_once_with(
+                mock.ANY, "unused", ["coiled metal mechanical spring"]
+            )
+
     def test_incremental_run_prunes_rows_removed_from_vocabulary(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
