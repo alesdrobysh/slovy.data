@@ -77,12 +77,12 @@ copies `output/…/{vectors.bin,words.json,targets.json}` → `pobach/data/` and
 make verify-game                    # compare with the current game checkout
 make deploy GAME_DIR=../slovy.games # copy after an intentional regeneration
 ```
-⚠️ Побач's daily word is chosen by an LCG keyed on **target pool size**
-(`game-service.ts`); both games number days from an epoch date (`GAME_EPOCHS`
-in `../slovy.games/src/shared/config.ts`). If this regen changed the pool
-size/composition or puzzle set enough to shift day-index → word/puzzle
-mapping, bump `POBACH_EPOCH_DATE`/`VALOSHKA_EPOCH_DATE` in the same deploy —
-otherwise already-played days can retroactively reshuffle for players.
+Побач reads contiguous day indexes from `history`, then plays `pool` in order.
+Before shuffling future words, move all played entries through the current
+Minsk day from the front of `pool` into `history`. Keep the epoch unchanged
+when preserving the schedule. Both games use `GAME_EPOCHS` in
+`../slovy.games/src/shared/config.ts`. If a regeneration intentionally resets
+the schedule, update the corresponding epoch in the same deploy.
 
 ## Adding a Word
 
@@ -105,7 +105,7 @@ otherwise already-played days can retroactively reshuffle for players.
 - All words must use same pipeline (embedding model consistency)
 - Word normalization: lowercase + apostrophe normalization before embedding
 - Float jitter is seeded per word index (`JITTER_SEED + idx`) — deterministic
-- Pool size determines LCG modulus in the game (auto-optimized)
+- Keep historical words out of the ordered future pool.
 - Run scripts from the repo root — several use CWD-relative paths
 - `output/gemini_translated/` is the API-expensive embedding cache — never delete it
 - Published artifacts must remain byte-identical to the consumer checkout until

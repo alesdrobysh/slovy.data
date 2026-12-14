@@ -87,14 +87,12 @@ make verify-game                    # current snapshot already matches the game
 make deploy GAME_DIR=../slovy.games # after an intentional regeneration
 ```
 
-⚠️ Побач picks the daily word via an LCG keyed on **target pool size**
-(`../slovy.games/src/games/pobach/lib/game-service.ts`), and both games number
-days from an epoch date (`GAME_EPOCHS` in
-`../slovy.games/src/shared/config.ts`). If the regen changes the pool size/
-composition or the puzzle set in a way that would shift what day index N
-mapped to, bump the matching `POBACH_EPOCH_DATE`/`VALOSHKA_EPOCH_DATE` as part
-of this deploy — otherwise players who already played day N could see it
-retroactively reshuffled.
+Побач reads contiguous day indexes from `history`, then plays `pool` in order.
+Before shuffling future words, move all played entries through the current
+Minsk day from the front of `pool` into `history`. Keep the epoch unchanged
+when preserving the schedule. Both games use `GAME_EPOCHS` in
+`../slovy.games/src/shared/config.ts`. If a regeneration intentionally resets
+the schedule, update the corresponding epoch in the same deploy.
 
 ## 📄 Data formats
 

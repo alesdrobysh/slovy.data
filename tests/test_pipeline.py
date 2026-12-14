@@ -556,7 +556,7 @@ class VersionedDataValidationTests(unittest.TestCase):
             bytes([1]) * (len(words) * validate_data.VEC_DIMS)
         )
         (pobach_data / "targets.json").write_text(
-            json.dumps({"history": {"0": words[0]}, "pool": [words[0]]}),
+            json.dumps({"history": {"0": words[0]}, "pool": [words[1]]}),
             encoding="utf-8",
         )
 
@@ -592,6 +592,15 @@ class VersionedDataValidationTests(unittest.TestCase):
                 self.run_validator(pobach_data, valoshka_data),
                 0,
             )
+
+    def test_history_word_in_future_pool_fails(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pobach_data, valoshka_data, _ = self.make_fixture(Path(temp_dir))
+            path = pobach_data / "targets.json"
+            targets = json.loads(path.read_text(encoding="utf-8"))
+            targets["pool"].append(targets["history"]["0"])
+            path.write_text(json.dumps(targets), encoding="utf-8")
+            self.assertEqual(self.run_validator(pobach_data, valoshka_data), 1)
 
     def test_impossible_calendar_date_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:

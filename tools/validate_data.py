@@ -19,19 +19,12 @@ VEC_DIMS = 384
 EXPECTED_PUZZLES = 365
 
 failures = 0
-warnings = 0
 
 
 def fail(msg):
     global failures
     failures += 1
     print(f"  ❌ {msg}")
-
-
-def warn(msg):
-    global warnings
-    warnings += 1
-    print(f"  ⚠️  {msg}")
 
 
 def ok(msg):
@@ -116,12 +109,8 @@ def check_pobach():
 
     word_set = set(words)
     pool_set = set(pool)
-    missing_history = [word for word in history.values() if word not in pool_set]
-    if missing_history:
-        warn(
-            f"{len(missing_history)} history word(s) missing from pool: "
-            f"{missing_history[:5]}"
-        )
+    if pool_set.intersection(history.values()):
+        fail("targets.json: pool contains words already in history")
 
     target_words = pool_set | set(history.values())
     missing_vectors = sorted(target_words - word_set)
@@ -307,18 +296,17 @@ def check_valoshka():
 
 
 def main() -> int:
-    global failures, warnings
+    global failures
     failures = 0
-    warnings = 0
 
     print("\n📦 Validating versioned game data…")
     check_pobach()
     check_valoshka()
     print()
     if failures:
-        print(f"❌ {failures} failure(s), {warnings} warning(s)\n")
+        print(f"❌ {failures} failure(s)\n")
         return 1
-    print(f"✅ All data checks passed ({warnings} warning(s)).\n")
+    print("✅ All data checks passed.\n")
     return 0
 
 
