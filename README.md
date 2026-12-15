@@ -2,7 +2,7 @@
 
 **Data pipelines powering [slovy.games](https://slovy.games)** — daily Belarusian word games.
 
-Every word list, embedding, target pool and puzzle the games serve is born here.
+This repository contains the pipelines and the data files that ship with Побач and Валошка.
 
 | 🎮 Game | 📦 Versioned data | ⚙️ Pipeline |
 | --- | --- | --- |
@@ -12,17 +12,18 @@ Every word list, embedding, target pool and puzzle the games serve is born here.
 ## 🚀 Quickstart
 
 ```bash
-git clone --recurse-submodules <this-repo> && cd slovy.data
+git clone https://github.com/alesdrobysh/slovy.data.git
+cd slovy.data
 make setup          # venv + deps + slouniki submodule
 make test           # pipeline regression tests
 make validate       # sanity-check the versioned data
 make check WORD=клон  # see it work: semantic neighbors, no API key needed
 ```
 
-The repo ships with the current deployable data — **validation and the CLI work
-offline out of the box**. Regeneration uses local, gitignored caches under
-`output/`; an API key is needed only when adding embeddings or running LLM
-curation (`export POBACH_GEMINI_API_KEY=…`, see `.env.example`).
+Run commands from the repository root. After setup, the checks above work
+offline without a Gemini key or a GrammarDB download. To play a round with
+Node.js, run `node cli/game.js сонца` and type `exit` to quit. See the
+[CLI guide](cli/README.md) for ranks and custom data directories.
 
 ## 🗺️ Repo map
 
@@ -48,51 +49,87 @@ curation (`export POBACH_GEMINI_API_KEY=…`, see `.env.example`).
 
 ## ⚙️ Pipelines
 
-Everything is a `make` target; the repo venv is used automatically — no activation needed.
+Run `make` to list the available targets. They use `venv/bin/python` automatically.
 
 ### Побач
 
-```bash
-make db         # one-time: build SQLite DBs from sources/ (needs sources/grammardb)
-make embed      # 1. BE→EN translate + embed new words (incremental; needs API key)
-make compress   # 2. PCA → L2 norm → float jitter → Int8 (DIMS=384, local, no cost)
-make targets    # score target candidates with Gemini (incremental; needs API key)
-make publish    # refresh both games' versioned data and validate everything
-make verify-game  # prove the published files match ../slovy.games byte-for-byte
+**Before regenerating embeddings**, restore the working vocabulary at
+`output/ultimate_build/words.json` and the cache at `output/gemini_translated/`
+from your pipeline checkout. Git excludes both. The published word list
+contains only words that passed filtering. Without a cache, `make embed`
+can incur API costs for the entire vocabulary.
+
+Set `POBACH_GEMINI_API_KEY` in your shell for `make embed` and `make targets`
+(see [.env.example](.env.example)). To add a word, append it to the working
+vocabulary. To correct a translation, edit
+[`pobach/translation_overrides.json`](pobach/translation_overrides.json).
+Use a phrase that distinguishes meanings when English words overlap. For
+example, these entries keep two senses of “well” separate.
+
+```json
+{
+  "добра": "well successfully or in a good manner",
+  "калодзеж": "deep water well dug into the ground"
+}
 ```
 
-Adding one word: append it to `output/ultimate_build/words.json`, then `make embed compress publish`.
-
-`make targets` produces scored candidates under `output/target_generation/`.
-The publishable `output/ultimate_build/targets.json` remains an intentional
-curation boundary because changing its pool changes the daily-word sequence;
-preserve its `history` object when updating the pool.
-
-### Валошка
+`make embed` loads the overrides automatically. A changed override skips
+automatic translation and requests a new embedding. Unchanged rows reuse
+the cache. Compression runs locally over the full vocabulary because PCA
+depends on all rows.
 
 ```bash
-make puzzles    # generate from tsblm2022 → output/spelling_bee/puzzles.json
-make publish    # refresh both games' versioned data and validate everything
+make embed
+make compress    # PCA → L2 normalization → seeded jitter → Int8, 384 dimensions
+node cli/game.js --data=output/gemini_translated_compressed/384d калодзеж
 ```
 
-Puzzle generation defaults to the current Valoshka epoch, `2026-07-10`.
+#### Selecting daily targets
 
-### Deploying to the game
-
-Deployment is a separate, explicit command because data changes affect player
-epochs:
-
-```bash
-make verify-game                    # current snapshot already matches the game
-make deploy GAME_DIR=../slovy.games # after an intentional regeneration
-```
+Build the [dictionary databases](#grammar-databases) with `make db`, then run
+`make targets` against the compressed 384-dimensional data. Review
+`output/target_generation/approved_targets.json` and manually update
+`output/ultimate_build/targets.json`. Start from the published
+[`targets.json`](pobach/data/targets.json) if you have no working copy.
 
 Побач reads contiguous day indexes from `history`, then plays `pool` in order.
 Before shuffling future words, move all played entries through the current
-Minsk day from the front of `pool` into `history`. Keep the epoch unchanged
-when preserving the schedule. Both games use `GAME_EPOCHS` in
-`../slovy.games/src/shared/config.ts`. If a regeneration intentionally resets
-the schedule, update the corresponding epoch in the same deploy.
+Minsk day from the front of `pool` into `history`. Keep historical words
+out of the future pool and leave the epoch unchanged to preserve the schedule.
+
+### Валошка
+
+`make puzzles` generates `output/spelling_bee/puzzles.json` starting on
+`2026-07-10`. It reuses `output/spelling_bee/wordlist.json` when available.
+After changing tsblm2022 or [the forbidden-word list](vocabulary/data/forbidden_words.txt),
+rebuild the word list and puzzles together.
+
+```bash
+venv/bin/python valoshka/scripts/generate_spelling_bee.py --force
+```
+
+### Publishing and deploying
+
+1. Run `make verify-game` before publishing to check for existing differences
+   with the game checkout. Review any mismatch before overwriting files.
+2. Check **all four inputs** below, even when changing only one game.
+   `make publish` copies them in sequence before validating, so a missing
+   input can leave a partial update.
+
+   | Source under `output/` | Versioned destination |
+   | --- | --- |
+   | `gemini_translated_compressed/384d/{vectors.bin,words.json}` | `pobach/data/` |
+   | `ultimate_build/targets.json` | `pobach/data/` |
+   | `spelling_bee/puzzles.json` | `valoshka/data/` |
+
+3. Run `make publish` and review `git diff --stat`. Use `make check WORD=калодзеж`
+   to inspect neighbors in the newly published data.
+4. When ready, run `make deploy GAME_DIR=../slovy.games`. This validates the
+   data, copies it into the local game checkout and checks byte-for-byte
+   equality. It also checks the Валошка epoch against the first puzzle date.
+
+If you intentionally reset a schedule, update the corresponding entry in
+`GAME_EPOCHS` in `../slovy.games/src/shared/config.ts` in the same deploy.
 
 ## 📄 Data formats
 
@@ -103,7 +140,9 @@ the schedule, update the corresponding epoch in the same deploy.
 | `pobach/data/targets.json` | `{history: {day: word}, pool: […]}` |
 | `valoshka/data/puzzles.json` | `[{date, center, outer: [6], answers: […]}, …]` |
 
-## 🧰 GrammarDB (external download)
+<a id="grammar-databases"></a>
+
+## 🧰 Dictionary databases
 
 `make db` expects a GrammarDB XML release (`A1.xml`, `N1.xml`, …) at `sources/grammardb/`.
 Grab one from [github.com/Belarus/GrammarDB](https://github.com/Belarus/GrammarDB), e.g.:
@@ -127,6 +166,3 @@ Large or reproducible files are intentionally excluded from Git:
 
 Do not delete `output/gemini_translated/` in a working pipeline checkout: it is
 the incremental cache that prevents paying to embed unchanged words again.
-
-The versioned artifacts in this repository are byte-identical to the current
-files in `../slovy.games`; `make verify-game` enforces that invariant locally.
